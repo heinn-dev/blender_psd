@@ -374,7 +374,7 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
             item.is_property_dirty = False
 
 
-def perform_save_images(context, psd_path, images, property_items=None):
+def perform_save_images(context, psd_path, images, property_items=None, force=False):
     props = context.scene.bpsd_props
 
     updates = []
@@ -400,10 +400,13 @@ def perform_save_images(context, psd_path, images, property_items=None):
             print(f"Skipping save for Smart Object content: {item.name}")
             continue
         
-        # Include blend mode update if item exists (merging image save + prop save)
+        # Only send blend mode / opacity when Blender actually changed them.
+        # Echoing back unchanged values would overwrite edits made in Photoshop
+        # since the last sync - which matters now that a save no longer requires
+        # Photoshop to have a clean document.
         b_mode = None
         opac = None
-        if item:
+        if item and (item.is_property_dirty or force):
             b_mode = item.blend_mode
             opac = item.opacity
 
@@ -478,14 +481,11 @@ def perform_save_images(context, psd_path, images, property_items=None):
         return {'FINISHED'}, "Saved to disk."
 
     # Fast path: push only the changed layers into the open document and let
-    # Photoshop save. Blend mode and opacity still go through photoshopapi, so
-    # a pending property edit sends the whole save down the legacy path rather
-    # than splitting the write across two writers.
+    # Photoshop save. Pixels, masks, blend mode and opacity all go this way;
+    # property-only updates ride along as specs with no image.
     can_push = (
         props.use_ps_direct_sync
         and props.auto_refresh_ps
-        and not valid_prop_items
-        and all(u['pixels'] is not None for u in updates)
         and ps_bridge.is_available()
     )
 
@@ -500,6 +500,12 @@ def perform_save_images(context, psd_path, images, property_items=None):
 
                     count = len(result.get('layers', []))
                     msg = f"Synced {count} layer(s) to Photoshop."
+
+                    # Photoshop had unsaved work and we saved it along with our
+                    # own changes. Harmless for layers Blender owns, but the
+                    # user should know their document was written.
+                    if result.get('ps_was_dirty'):
+                        msg += " (PS had unsaved changes; document saved)"
 
                     # Text and smart-object layers are deliberately left alone;
                     # say so, or they look like they saved when they did not.
@@ -654,7 +660,8 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
         count_str = f"{len(images_to_save)} images, {len(dirty_props)} properties"
         self.report({'INFO'}, f"{action} {count_str}...")
 
-        status, msg = perform_save_images(context, active_psd, images_to_save, property_items=dirty_props)
+        status, msg = perform_save_images(context, active_psd, images_to_save,
+                                          property_items=dirty_props, force=self.force)
 
         if 'CANCELLED' in status:
             self.report({'ERROR'}, msg)

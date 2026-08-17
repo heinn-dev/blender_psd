@@ -24,6 +24,7 @@ var bpsdDoc = null;
 var bpsdApplied = [];
 var bpsdSkipped = [];
 var bpsdErrors = [];
+var bpsdWasDirty = false;
 
 function sid(s) { return stringIDToTypeID(s); }
 
@@ -58,13 +59,15 @@ function bpsdJsonEscape(s) {
 function bpsdWriteResult(ok, reason) {
     var parts = [];
     parts.push('"ok":' + (ok ? "true" : "false"));
+    parts.push('"ps_was_dirty":' + (bpsdWasDirty ? "true" : "false"));
     if (reason) parts.push('"reason":"' + bpsdJsonEscape(reason) + '"');
 
     var layers = [];
     for (var i = 0; i < bpsdApplied.length; i++) {
         var a = bpsdApplied[i];
         layers.push('{"name":"' + bpsdJsonEscape(a.name) + '","layer_id":' + a.id +
-                    ',"matched_by":"' + a.how + '","is_mask":' + (a.isMask ? "true" : "false") + '}');
+                    ',"matched_by":"' + a.how + '","is_mask":' + (a.isMask ? "true" : "false") +
+                    ',"props_only":' + (a.propsOnly ? "true" : "false") + '}');
     }
     parts.push('"layers":[' + layers.join(",") + ']');
 
@@ -194,27 +197,107 @@ function bpsdHasMask(layer) {
 
 // ---------------------------------------------------------------- apply
 
-function bpsdApplyLayer(spec) {
+/*
+ * Accessing an invalid name on an ExtendScript enumeration throws rather than
+ * returning undefined, so the lookup has to be guarded.
+ */
+function bpsdBlendMode(name) {
+    try {
+        var mode = BlendMode[name];
+        return (mode === undefined) ? null : mode;
+    } catch (e) {
+        return null;
+    }
+}
+
+/*
+ * Read-only: works out what a spec would change, without touching anything.
+ *
+ * This exists so suspendHistory is only entered when there is real work.
+ * Entering it unconditionally adds a history state - and marks the document
+ * dirty - even when the callback does nothing.
+ *
+ * Blend mode and opacity apply to every layer type: text, smart objects,
+ * adjustment layers and groups included. Photoshop stores opacity as a byte
+ * and Blender carries it as 0..1, so the value round-trips stably through *100.
+ */
+function bpsdPlanProps(layer, spec) {
+    var plan = { blend: null, opacity: null };
+
+    if (spec.blend_mode) {
+        var mode = bpsdBlendMode(spec.blend_mode);
+
+        if (mode === null) {
+            bpsdSkipped.push(layer.name + " (unknown blend mode " + spec.blend_mode + ")");
+        } else if (spec.blend_mode === "PASSTHROUGH" && layer.typename !== "LayerSet") {
+            // Pass Through only exists on groups; setting it elsewhere throws.
+            bpsdSkipped.push(layer.name + " (pass through is groups only)");
+        } else {
+            try {
+                if (layer.blendMode !== mode) plan.blend = mode;
+            } catch (e) {
+                bpsdErrors.push(layer.name + " blend mode: " + e);
+            }
+        }
+    }
+
+    if (spec.opacity !== undefined && spec.opacity !== null) {
+        try {
+            var want = spec.opacity * 100;
+            if (Math.abs(layer.opacity - want) > 0.2) plan.opacity = want;
+        } catch (e) {
+            bpsdErrors.push(layer.name + " opacity: " + e);
+        }
+    }
+
+    return plan;
+}
+
+function bpsdPlanLayer(spec) {
     var resolved = bpsdResolveLayer(bpsdDoc, spec);
     var layer = resolved.layer;
 
     if (!layer) {
         bpsdErrors.push("layer not found: " + (spec.name || spec.layer_path));
-        return;
+        return null;
     }
 
-    // Clearing and filling a text or smart-object layer would rasterise it.
-    // Those are exactly the layers this whole approach exists to protect, so
-    // this is a skip rather than an error: failing the job would send the save
-    // down the legacy path, where photoshopapi rewrites the file and damages
-    // the very layer we just declined to touch.
-    if (!spec.is_mask && layer.kind !== LayerKind.NORMAL) {
-        bpsdSkipped.push(layer.name + " (" + layer.kind + ")");
-        return;
+    var props = bpsdPlanProps(layer, spec);
+    var fill = false;
+
+    if (spec.file) {
+        // Clearing and filling a text or smart-object layer would rasterise it.
+        // Those are exactly the layers this whole approach exists to protect,
+        // so this is a skip rather than an error: failing the job would send the
+        // save down the legacy path, where photoshopapi rewrites the file and
+        // damages the very layer we just declined to touch. Blend mode and
+        // opacity still apply to it.
+        if (!spec.is_mask && layer.kind !== LayerKind.NORMAL) {
+            bpsdSkipped.push(layer.name + " (" + layer.kind + ")");
+        } else if (spec.is_mask && !bpsdHasMask(layer)) {
+            bpsdSkipped.push(layer.name + " (no layer mask)");
+        } else {
+            fill = true;
+        }
     }
 
-    if (spec.is_mask && !bpsdHasMask(layer)) {
-        bpsdSkipped.push(layer.name + " (no layer mask)");
+    if (!fill && props.blend === null && props.opacity === null) return null;
+
+    return { spec: spec, layer: layer, how: resolved.how, props: props, fill: fill };
+}
+
+function bpsdApplyOne(item) {
+    var layer = item.layer;
+    var spec = item.spec;
+
+    if (item.props.blend !== null) layer.blendMode = item.props.blend;
+    if (item.props.opacity !== null) layer.opacity = item.props.opacity;
+
+    if (!item.fill) {
+        bpsdApplied.push({
+            name: layer.name, id: layer.id, how: item.how,
+            isMask: false, propsOnly: true
+        });
         return;
     }
 
@@ -250,19 +333,20 @@ function bpsdApplyLayer(spec) {
     bpsdApplied.push({
         name: layer.name,
         id: layer.id,
-        how: resolved.how,
+        how: item.how,
         isMask: !!spec.is_mask
     });
 }
 
 // Called through suspendHistory so the whole sync collapses into one undo step.
+var bpsdPlanned = [];
+
 function bpsdApplyAll() {
-    for (var i = 0; i < bpsdJob.layers.length; i++) {
+    for (var i = 0; i < bpsdPlanned.length; i++) {
         try {
-            bpsdApplyLayer(bpsdJob.layers[i]);
+            bpsdApplyOne(bpsdPlanned[i]);
         } catch (e) {
-            var spec = bpsdJob.layers[i];
-            bpsdErrors.push((spec.name || "?") + ": " + e);
+            bpsdErrors.push((bpsdPlanned[i].layer.name || "?") + ": " + e);
             bpsdDeletePattern();
         }
     }
@@ -288,7 +372,16 @@ function bpsdMain() {
         return;
     }
 
-    if (bpsdJob.require_clean && bpsdDoc.saved === false) {
+    bpsdWasDirty = (bpsdDoc.saved === false);
+
+    /*
+     * Unsaved work in Photoshop used to abort the sync, because the old path
+     * reloaded the whole document and would have thrown that work away. This
+     * path only rewrites the specific layers Blender owns, so it is safe to
+     * proceed - but the save below does commit the user's in-progress edits
+     * too, so the fact is reported back and surfaced in Blender.
+     */
+    if (bpsdJob.require_clean && bpsdWasDirty) {
         bpsdWriteResult(false, "ps_dirty");
         return;
     }
@@ -299,7 +392,21 @@ function bpsdMain() {
     app.preferences.rulerUnits = Units.PIXELS;
 
     try {
-        bpsdDoc.suspendHistory("BlenderPSD Sync", "bpsdApplyAll()");
+        // Plan first, without touching the document: entering suspendHistory
+        // adds a history state and dirties the document even if nothing is
+        // applied, so a job that turns out to be all skips must not enter it.
+        for (var i = 0; i < bpsdJob.layers.length; i++) {
+            try {
+                var item = bpsdPlanLayer(bpsdJob.layers[i]);
+                if (item) bpsdPlanned.push(item);
+            } catch (e) {
+                bpsdErrors.push((bpsdJob.layers[i].name || "?") + ": " + e);
+            }
+        }
+
+        if (bpsdPlanned.length > 0) {
+            bpsdDoc.suspendHistory("BlenderPSD Sync", "bpsdApplyAll()");
+        }
 
         // Skips do not block the save, but if everything was skipped there is
         // nothing to write and a save would only cost a full re-encode.

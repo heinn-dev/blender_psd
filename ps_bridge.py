@@ -92,30 +92,42 @@ def _write_rgba_png(path, arr):
 
 # ------------------------------------------------------------------ job build
 
-def _serialize_layer(job_dir, index, update):
-    """Write one layer's pixels as a PNG for Photoshop to open.
+def _layer_spec(job_dir, index, update):
+    """Turn one update into a job spec, writing its PNG if it has pixels.
+
+    Updates with no pixels are property-only (a blend mode or opacity change on
+    a layer whose image is untouched); those carry no file and the JSX just sets
+    the properties.
 
     Masks reuse the same RGBA PNG: the addon already stores a mask as grey in
     all three colour channels with full alpha, so filling the mask channel with
     it picks up the right luminance.
     """
-    pixels = psd_engine._prepare_blender_pixels(
-        update["pixels"], update["width"], update["height"]
-    )
-
-    filename = f"{index}.png"
-    _write_rgba_png(os.path.join(job_dir, filename), pixels)
-
-    return {
-        "file": filename,
+    spec = {
         "layer_id": int(update.get("layer_id") or 0),
         "layer_path": update.get("layer_path") or "",
         "name": update.get("name") or "",
-        "is_mask": bool(update["is_mask"]),
+        "is_mask": bool(update.get("is_mask")),
     }
 
+    if update.get("pixels") is not None:
+        pixels = psd_engine._prepare_blender_pixels(
+            update["pixels"], update["width"], update["height"]
+        )
+        filename = f"{index}.png"
+        _write_rgba_png(os.path.join(job_dir, filename), pixels)
+        spec["file"] = filename
 
-def push_updates(psd_path, updates, canvas_w, canvas_h, require_clean=True):
+    if update.get("blend_mode"):
+        spec["blend_mode"] = update["blend_mode"]
+
+    if update.get("opacity") is not None:
+        spec["opacity"] = float(update["opacity"])
+
+    return spec
+
+
+def push_updates(psd_path, updates, canvas_w, canvas_h, require_clean=False):
     """Stage a job and launch the JSX. Returns the job dir, or None."""
     root = bridge_root()
 
@@ -125,11 +137,7 @@ def push_updates(psd_path, updates, canvas_w, canvas_h, require_clean=True):
         job_dir = os.path.join(root, job_id)
         os.makedirs(job_dir)
 
-        layers = []
-        for i, update in enumerate(updates):
-            if update.get("pixels") is None:
-                continue
-            layers.append(_serialize_layer(job_dir, i, update))
+        layers = [_layer_spec(job_dir, i, u) for i, u in enumerate(updates)]
 
         if not layers:
             shutil.rmtree(job_dir, ignore_errors=True)
