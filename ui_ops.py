@@ -169,6 +169,33 @@ def run_photoshop_refresh(target_psd_path):
     else:
         print("Linux is not supported for Photoshop interop.")
 
+def open_in_photoshop(target_psd_path):
+    """Ask an already-running Photoshop to open the synced PSD.
+
+    Fire-and-forget: opening a large document blocks the COM call for as long as
+    Photoshop takes to read it, and waiting on that would freeze Blender.
+
+    Photoshop is never launched if it is closed - GetObject in the script makes
+    it a no-op. Note this goes through the COM DOM rather than a JSX file, so it
+    neither trips Photoshop's script warning nor steals focus from Blender.
+    """
+    current_dir = os.path.join(os.path.dirname(__file__), "interop")
+
+    if sys.platform == 'win32':
+        runner = os.path.join(current_dir, "open_document.vbs")
+        if os.path.exists(runner):
+            subprocess.Popen(["wscript", runner, target_psd_path])
+            return True
+
+    elif sys.platform == 'darwin':
+        cmd = (f'tell application id "com.adobe.Photoshop" to '
+               f'open POSIX file "{target_psd_path}"')
+        subprocess.Popen(["osascript", "-e", cmd])
+        return True
+
+    return False
+
+
 def is_photoshop_file_unsaved(target_psd_path, trigger_alert=False):
     current_dir = os.path.join(os.path.dirname(__file__), "interop")
     trigger_str = "TRUE" if trigger_alert else "FALSE"

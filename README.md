@@ -15,6 +15,7 @@ Drag into Blender or go to `Preferences > Add-ons > Install from disk`
 - in Blender, open the image editor, drag in a .psd
 - on the sidebar / n-menu, select `BPSD`
 - pick the image on the dropdown, and press `Sync file`
+  - if Photoshop is already running, it will open the same .psd for you (toggle `Open in PS` next to the sync options). It won't launch Photoshop if it's closed, and it won't steal focus from Blender
 - click on a layer in the layer hierarchy to preview it in the image editor window
 - clicking on a layer also selects it as the active texture in paint mode (set the material slot menu to "Single Image" mode)
 

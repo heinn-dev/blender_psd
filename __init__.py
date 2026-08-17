@@ -248,6 +248,17 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
         default=True
     ) # type: ignore
 
+    open_in_ps_on_connect: bpy.props.BoolProperty(
+        name="Open in Photoshop",
+        description=(
+            "When you press Sync file, ask a running Photoshop to open the same "
+            "PSD. Photoshop is never launched if it is closed, and focus stays "
+            "in Blender. Direct Layer Sync only engages while Photoshop has the "
+            "document open, so this keeps the fast save path available"
+        ),
+        default=True
+    ) # type: ignore
+
     ps_sync_status: bpy.props.StringProperty(
         name="Sync Status",
         default="",
@@ -342,6 +353,21 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
     bl_idname = "bpsd.connect_psd"
     bl_label = "Connect"
     bl_description = "Keep the selected file in sync"
+
+    def invoke(self, context, event):
+        """Only the sidebar button reaches here.
+
+        auto_sync_check re-runs this operator with EXEC_DEFAULT on every
+        incoming change, which bypasses invoke - so Photoshop is nudged when the
+        user actually clicks Sync, and never on a background re-parse.
+        """
+        result = self.execute(context)
+
+        props = context.scene.bpsd_props
+        if 'FINISHED' in result and props.open_in_ps_on_connect and props.active_psd_path:
+            ui_ops.open_in_photoshop(props.active_psd_path)
+
+        return result
 
     def execute(self, context):
         props = context.scene.bpsd_props

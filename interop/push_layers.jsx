@@ -130,26 +130,49 @@ function bpsdResolveLayer(doc, spec) {
 
 // ---------------------------------------------------------------- pattern
 
+/*
+ * The source document is closed in a finally: Define Pattern throws on a fully
+ * transparent selection ("the selected area is empty"), and without this the
+ * temp document was left open in Photoshop whenever that happened.
+ *
+ * Blender flags fully transparent layers as `clear` so they never reach here,
+ * but any other Define Pattern failure must not leak a document either.
+ */
 function bpsdDefinePattern(pngPath) {
-    var src = app.open(new File(pngPath));
-    app.activeDocument = src;
-    src.selection.selectAll();
+    var src = null;
+    try {
+        src = app.open(new File(pngPath));
+        app.activeDocument = src;
+        src.selection.selectAll();
 
-    var d = new ActionDescriptor();
-    var r = new ActionReference();
-    r.putClass(sid("pattern"));
-    d.putReference(sid("null"), r);
+        var d = new ActionDescriptor();
+        var r = new ActionReference();
+        r.putClass(sid("pattern"));
+        d.putReference(sid("null"), r);
 
-    var r2 = new ActionReference();
-    r2.putProperty(sid("selectionClass"), sid("selection"));
-    r2.putEnumerated(sid("document"), sid("ordinal"), sid("targetEnum"));
-    d.putReference(sid("using"), r2);
-    d.putString(sid("name"), BPSD_PATTERN);
+        var r2 = new ActionReference();
+        r2.putProperty(sid("selectionClass"), sid("selection"));
+        r2.putEnumerated(sid("document"), sid("ordinal"), sid("targetEnum"));
+        d.putReference(sid("using"), r2);
+        d.putString(sid("name"), BPSD_PATTERN);
 
-    executeAction(sid("make"), d, DialogModes.NO);
+        executeAction(sid("make"), d, DialogModes.NO);
+        src.selection.deselect();
+    } finally {
+        if (src) {
+            try { src.close(SaveOptions.DONOTSAVECHANGES); } catch (e) {}
+        }
+    }
+}
 
-    src.selection.deselect();
-    src.close(SaveOptions.DONOTSAVECHANGES);
+// An art layer with no pixels at all reports zero-size bounds.
+function bpsdLayerIsEmpty(layer) {
+    try {
+        var b = layer.bounds;
+        return (b[0].value === b[2].value) || (b[1].value === b[3].value);
+    } catch (e) {
+        return false;
+    }
 }
 
 function bpsdFillPattern() {
@@ -264,8 +287,9 @@ function bpsdPlanLayer(spec) {
 
     var props = bpsdPlanProps(layer, spec);
     var fill = false;
+    var clear = false;
 
-    if (spec.file) {
+    if (spec.file || spec.clear) {
         // Clearing and filling a text or smart-object layer would rasterise it.
         // Those are exactly the layers this whole approach exists to protect,
         // so this is a skip rather than an error: failing the job would send the
@@ -276,32 +300,44 @@ function bpsdPlanLayer(spec) {
             bpsdSkipped.push(layer.name + " (" + layer.kind + ")");
         } else if (spec.is_mask && !bpsdHasMask(layer)) {
             bpsdSkipped.push(layer.name + " (no layer mask)");
+        } else if (spec.clear) {
+            // Blender's image is fully transparent, so there is nothing to
+            // define a pattern from - just empty the layer. Already-empty
+            // layers are left alone so the job stays a no-op.
+            clear = !bpsdLayerIsEmpty(layer);
         } else {
             fill = true;
         }
     }
 
-    if (!fill && props.blend === null && props.opacity === null) return null;
+    if (!fill && !clear && props.blend === null && props.opacity === null) return null;
 
-    return { spec: spec, layer: layer, how: resolved.how, props: props, fill: fill };
+    return {
+        spec: spec, layer: layer, how: resolved.how,
+        props: props, fill: fill, clear: clear
+    };
 }
 
 function bpsdApplyOne(item) {
     var layer = item.layer;
     var spec = item.spec;
 
+    // Define the pattern before mutating anything: it is the step that can
+    // fail, and doing it first keeps a failed layer entirely untouched rather
+    // than leaving it with a new blend mode but its old pixels. Only opens a
+    // document when there is something to define a pattern from.
+    if (item.fill) bpsdDefinePattern(BPSD_JOB_DIR + "/" + spec.file);
+
     if (item.props.blend !== null) layer.blendMode = item.props.blend;
     if (item.props.opacity !== null) layer.opacity = item.props.opacity;
 
-    if (!item.fill) {
+    if (!item.fill && !item.clear) {
         bpsdApplied.push({
             name: layer.name, id: layer.id, how: item.how,
             isMask: false, propsOnly: true
         });
         return;
     }
-
-    bpsdDefinePattern(BPSD_JOB_DIR + "/" + spec.file);
 
     app.activeDocument = bpsdDoc;
     bpsdDoc.activeLayer = layer;
@@ -311,6 +347,19 @@ function bpsdApplyOne(item) {
         layer.pixelsLocked = false;
         layer.transparentPixelsLocked = false;
     } catch (e) {}
+
+    if (item.clear) {
+        bpsdDoc.activeChannels = bpsdDoc.componentChannels;
+        bpsdDoc.selection.selectAll();
+        bpsdDoc.selection.clear();
+        bpsdDoc.selection.deselect();
+
+        bpsdApplied.push({
+            name: layer.name, id: layer.id, how: item.how,
+            isMask: false, propsOnly: false
+        });
+        return;
+    }
 
     if (spec.is_mask) {
         bpsdSelectMaskChannel();

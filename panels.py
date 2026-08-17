@@ -226,9 +226,17 @@ class BPSD_PT_main_panel(bpy.types.Panel):
         row.enabled = is_valid
 
         row = sync_col.row(align=True)
-        row.prop(props, "use_ps_direct_sync", text="Direct Layer Sync",
+
+        sub = row.row(align=True)
+        sub.prop(props, "use_ps_direct_sync", text="Direct Layer Sync",
                  icon='LINKED' if props.use_ps_direct_sync else 'UNLINKED')
-        row.enabled = is_valid and ps_bridge.is_available()
+        sub.enabled = is_valid and ps_bridge.is_available()
+
+        # Independent of the bridge: this just asks Photoshop to open the file.
+        sub = row.row(align=True)
+        sub.prop(props, "open_in_ps_on_connect", text="Open in PS",
+                 icon='FILE_TICK' if props.open_in_ps_on_connect else 'CANCEL')
+        sub.enabled = is_valid
 
         if props.ps_sync_status:
             sync_col.label(text=props.ps_sync_status)

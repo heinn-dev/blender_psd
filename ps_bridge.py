@@ -114,9 +114,18 @@ def _layer_spec(job_dir, index, update):
         pixels = psd_engine._prepare_blender_pixels(
             update["pixels"], update["width"], update["height"]
         )
-        filename = f"{index}.png"
-        _write_rgba_png(os.path.join(job_dir, filename), pixels)
-        spec["file"] = filename
+
+        # Photoshop refuses to define a pattern from a fully transparent
+        # selection ("the selected area is empty"), so a cleared layer is sent
+        # as a clear instruction instead - no PNG, and no temp document opened
+        # in Photoshop at all. Masks are always written opaque, so this only
+        # ever applies to colour layers.
+        if not spec["is_mask"] and not pixels[:, :, 3].any():
+            spec["clear"] = True
+        else:
+            filename = f"{index}.png"
+            _write_rgba_png(os.path.join(job_dir, filename), pixels)
+            spec["file"] = filename
 
     if update.get("blend_mode"):
         spec["blend_mode"] = update["blend_mode"]
