@@ -1,3 +1,5 @@
+import os
+import shutil
 import zlib
 import numpy as np
 import photoshopapi as psapi
@@ -427,6 +429,32 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
             
     return True
 
+def _write_psd(layered_file, psd_path):
+    """Write to a sibling temp file, then swap it into place.
+
+    photoshopapi writes in place, so a crash or a full disk mid-write left a
+    truncated PSD - the user's artwork. The temp name keeps the real extension
+    because photoshopapi refuses anything but .psd/.psb.
+    """
+    root, ext = os.path.splitext(psd_path)
+    tmp = f"{root}.bpsd-tmp{ext}"
+    try:
+        layered_file.write(tmp)
+        try:
+            os.replace(tmp, psd_path)
+        except OSError as e:
+            # Windows refuses to replace a file another process has open
+            # without delete sharing. Copying over it is the old in-place
+            # write; write() itself cannot be retried, it invalidates the file.
+            print(f"BPSD: could not swap in {tmp} ({e}); copying over instead")
+            shutil.copyfile(tmp, psd_path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
 def write_all_layers(psd_path, updates, canvas_w, canvas_h):
     try:
         layered_file = psapi.LayeredFile.read(psd_path)
@@ -443,7 +471,7 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
                 count += 1
 
         if count > 0:
-            layered_file.write(psd_path)
+            _write_psd(layered_file, psd_path)
             return True
         return False
 
@@ -473,6 +501,10 @@ def create_psd(path, width, height):
         img_data[2] = 255
 
         img_layer = psapi.ImageLayer_8bit(img_data, "Layer 1", width=width, height=height)
+        # Despite its docs ("0 indicates the layer is centered"), photoshopapi
+        # leaves a new layer centred on the canvas origin, half off-canvas.
+        img_layer.center_x = width / 2
+        img_layer.center_y = height / 2
         document.add_layer(img_layer)
 
         document.write(path)
@@ -498,7 +530,7 @@ def rename_layer(psd_path, layer_id, new_name):
 
         for layer in layered_file.layers:
             if find_and_rename(layer, layer_id, new_name):
-                layered_file.write(psd_path)
+                _write_psd(layered_file, psd_path)
                 return True
 
         return False
@@ -523,7 +555,7 @@ def set_layer_visibility(psd_path, layer_id, is_visible):
 
         for layer in layered_file.layers:
             if find_and_set_visibility(layer, layer_id, is_visible):
-                layered_file.write(psd_path)
+                _write_psd(layered_file, psd_path)
                 return True
 
         return False
@@ -548,7 +580,7 @@ def set_clipping_mask(psd_path, layer_id, is_clipping):
 
         for layer in layered_file.layers:
             if find_and_set_clipping(layer, layer_id, is_clipping):
-                layered_file.write(psd_path)
+                _write_psd(layered_file, psd_path)
                 return True
 
         return False

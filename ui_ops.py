@@ -117,18 +117,31 @@ def get_psd_group_name(psd_path):
     return f"PSD: {name}"
 
 def find_loaded_image(psd_path, layer_index, is_mask, layer_id=0):
+    """The Blender image holding a layer (or its mask), or None.
+
+    Matched by layer id. The list index is only a fallback for images that
+    carry no id, never one tagged for a different layer: indices shift
+    whenever layers are added or reordered, and the old fallback could hand
+    back another layer's image - which then got its pixels overwritten and
+    its tags rewritten. Files photoshopapi wrote and Photoshop never resaved
+    have id 0 on every layer, so for those the index is all there is.
+    """
+    fallback = None
+
     for img in bpy.data.images:
         if img.get("bpsd_is_temp"): continue
         if img.get("psd_path") != psd_path: continue
         if img.get("psd_is_mask", False) != is_mask: continue
 
-        if img.get("psd_layer_id") == layer_id:
+        img_id = img.get("psd_layer_id", 0)
+
+        if layer_id > 0 and img_id == layer_id:
             return img
 
-        elif img.get("psd_layer_index") == layer_index:
-            return img
+        if fallback is None and img_id == 0 and img.get("psd_layer_index") == layer_index:
+            fallback = img
 
-    return None
+    return fallback
 
 def _find_paint_slot(mat, image):
     for i, slot_image in enumerate(mat.texture_paint_images):
@@ -153,7 +166,7 @@ def _set_material_paint_slot(context, obj, mat, image):
     if slot >= 0 and mat.paint_active_slot != slot:
         mat.paint_active_slot = slot
 
-def _tag_paint_views(context):
+def tag_redraw_views(context):
     wm = context.window_manager
     if not wm:
         return
@@ -161,6 +174,23 @@ def _tag_paint_views(context):
         for area in window.screen.areas:
             if area.type in {'VIEW_3D', 'IMAGE_EDITOR'}:
                 area.tag_redraw()
+
+def paint_stroke_active():
+    """True while the user is mid-stroke (or in any other modal paint op).
+
+    Timers run between stroke steps, and the stroke holds on to the image
+    buffer it is drawing into. Reloading, repacking, rescaling or removing that
+    image underneath it is a classic way to crash Blender, so anything a timer
+    would do to layer images waits until this is False.
+    """
+    wm = bpy.context.window_manager
+    if not wm:
+        return False
+    for window in wm.windows:
+        for op in getattr(window, "modal_operators", ()):
+            if op.bl_idname.startswith("PAINT_OT_"):
+                return True
+    return False
 
 def focus_image_editor(context, image):
     if context.screen:
@@ -173,7 +203,7 @@ def focus_image_editor(context, image):
     # shown here too (highlight_psd), and it is also a paint slot via the PSD
     # Preview node - but auto_sync_check reverts any paint on it.
     if not image.get("bpsd_managed"):
-        _tag_paint_views(context)
+        tag_redraw_views(context)
         return
 
     ts = bpy.context.tool_settings.image_paint
@@ -216,7 +246,7 @@ def focus_image_editor(context, image):
                 target_tree.active = target_node
                 target_node.select = True
 
-    _tag_paint_views(context)
+    tag_redraw_views(context)
 
 
 def run_photoshop_refresh(target_psd_path):
@@ -267,43 +297,101 @@ def open_in_photoshop(target_psd_path):
     return False
 
 
-def is_photoshop_file_unsaved(target_psd_path, trigger_alert=False):
+# A status probe is a COM / AppleScript round trip into Photoshop: ~100ms when
+# Photoshop is idle, but it waits for as long as Photoshop is busy - saving,
+# showing a modal dialog, running our own JSX.
+PROBE_TIMEOUT = 10.0
+
+def _status_probe_args(target_psd_path, trigger_alert=False):
+    """Command line for interop/check_status, or None where there is none."""
     current_dir = os.path.join(os.path.dirname(__file__), "interop")
-    trigger_str = "TRUE" if trigger_alert else "FALSE"
+
+    if sys.platform == 'win32':
+        script = os.path.join(current_dir, "check_status.vbs")
+        args = ["cscript", "//Nologo", script, target_psd_path]
+    elif sys.platform == 'darwin':
+        script = os.path.join(current_dir, "check_status.scpt")
+        args = ["osascript", script, target_psd_path]
+    else:
+        return None
+
+    if not os.path.exists(script):
+        return None
+    if trigger_alert:
+        args.append("TRUE")
+    return args
+
+def _parse_status(output):
+    # check_status.vbs prints TRUE/FALSE, the AppleScript true/false.
+    return "true" in (output or "").lower()
+
+def is_photoshop_file_unsaved(target_psd_path, trigger_alert=False):
+    """Blocking probe, for user-initiated saves. The periodic check uses
+    StatusProbe instead, so Blender's UI never waits on Photoshop."""
+    args = _status_probe_args(target_psd_path, trigger_alert)
+    if args is None:
+        return None
 
     try:
-        if sys.platform == 'win32':
-            vbs_checker = os.path.join(current_dir, "check_status.vbs")
-            if not os.path.exists(vbs_checker): return None
-
-            args = ["cscript", "//Nologo", vbs_checker, target_psd_path]
-            if trigger_alert:
-                args.append(trigger_str)
-
-            result = subprocess.check_output(
-                args,
-                encoding='utf-8'
-            )
-            return "TRUE" in result.strip()
-
-        elif sys.platform == 'darwin':
-            scpt_checker = os.path.join(current_dir, "check_status.scpt")
-            if not os.path.exists(scpt_checker): return None
-
-            args = ["osascript", scpt_checker, target_psd_path]
-            if trigger_alert:
-                args.append(trigger_str)
-
-            result = subprocess.check_output(
-                args,
-                encoding='utf-8'
-            )
-            return "true" in result.lower()
-
+        return _parse_status(subprocess.check_output(args, encoding='utf-8', timeout=PROBE_TIMEOUT))
     except Exception:
         return False
 
-    return False
+
+PROBE_PENDING = object()
+
+class StatusProbe:
+    """One check_status run in the background, polled from a timer."""
+
+    def __init__(self, target_psd_path):
+        self.path = target_psd_path
+        self.started = time.monotonic()
+        self.proc = None
+
+        args = _status_probe_args(target_psd_path)
+        if args:
+            try:
+                self.proc = subprocess.Popen(args, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL, encoding='utf-8')
+            except OSError as e:
+                print(f"BPSD: could not start status probe: {e}")
+
+    def poll(self):
+        """PROBE_PENDING while running; then True / False, or None if unknown."""
+        if self.proc is None:
+            return None
+
+        if self.proc.poll() is None:
+            if time.monotonic() - self.started < PROBE_TIMEOUT:
+                return PROBE_PENDING
+            self.cancel()
+            return None
+
+        out, _ = self.proc.communicate()
+        if self.proc.returncode != 0:
+            return None
+        return _parse_status(out)
+
+    def cancel(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.communicate()
+
+def launch_status_alert(target_psd_path):
+    """Show the unsaved-changes conflict alert in Photoshop without waiting.
+
+    The alert is modal, so check_status does not return until someone clicks
+    OK in Photoshop - the old blocking call froze Blender that whole time.
+    Returns the process, so the caller can tell when it has been dismissed.
+    """
+    args = _status_probe_args(target_psd_path, trigger_alert=True)
+    if not args:
+        return None
+    try:
+        return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        print(f"BPSD: could not show conflict alert: {e}")
+        return None
 
 
 class BPSD_OT_select_layer(bpy.types.Operator):
@@ -419,7 +507,7 @@ def _set_sync_status(scene, msg):
 
     # Usually set from the bridge's timer, and nothing else would redraw the
     # sidebar until the mouse passed over it.
-    _tag_paint_views(bpy.context)
+    tag_redraw_views(bpy.context)
 
 # Why the direct push gave way to the legacy rewrite, in words for the sidebar.
 FALLBACK_REASONS = {
@@ -466,6 +554,7 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
                 print(f"BPSD: could not reload composite preview: {e}")
 
     saved_ids = set()
+    saved_paths = set()
     for name in image_names:
         img = bpy.data.images.get(name)
         if not img:
@@ -486,9 +575,15 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
         l_id = img.get("psd_layer_id", 0)
         if l_id > 0:
             saved_ids.add(l_id)
+        else:
+            saved_paths.add(img.get("psd_layer_path"))
 
     for item in props.layer_list:
-        if item.layer_id > 0 and item.layer_id in saved_ids:
+        # Layers with no id (files photoshopapi wrote, never resaved by
+        # Photoshop) are matched by path - otherwise their unsaved flag never
+        # cleared, and auto-sync would treat them as conflicting forever.
+        if (item.layer_id > 0 and item.layer_id in saved_ids) or \
+                (item.layer_id == 0 and item.path in saved_paths):
             item.is_property_dirty = False
             item.is_bpsd_dirty = False
         elif (item.layer_id, item.path) in prop_keys:
@@ -615,7 +710,9 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
     )
 
     if can_push:
+        t_start = time.monotonic()
         job_dir = ps_bridge.push_updates(psd_path, updates, canvas_w, canvas_h)
+        stage_s = time.monotonic() - t_start
 
         if job_dir:
             def on_done(result, reason):
@@ -623,8 +720,11 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                     finalize_save(scene, psd_path, image_names, prop_keys,
                                   reload_composite=True)
 
+                    total_s = stage_s + result.get('seen_after_s', 0.0)
+                    _log_sync_timings(result, stage_s, total_s)
+
                     count = len(result.get('layers', []))
-                    msg = f"Synced {count} layer(s) to Photoshop."
+                    msg = f"Synced {count} layer(s) to Photoshop in {total_s:.1f}s."
 
                     # Photoshop had unsaved work and we saved it along with our
                     # own changes. Harmless for layers Blender owns, but the
@@ -650,7 +750,8 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 _, msg = run_legacy(skip_refresh=(reason == "ps_dirty"))
                 _set_sync_status(scene, _fallback_status(reason, msg))
 
-            ps_bridge.start_poll(job_dir, on_done)
+            ps_bridge.start_poll(job_dir, on_done,
+                                 can_finish=lambda: not paint_stroke_active())
             _set_sync_status(scene, "Syncing to Photoshop...")
             return {'FINISHED'}, "Syncing to Photoshop..."
 
@@ -659,6 +760,26 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
     # nothing to explain. A failure to stage the job is worth a mention.
     _set_sync_status(scene, _fallback_status("stage_failed", msg) if can_push else msg)
     return status, msg
+
+
+def _log_sync_timings(result, stage_s, total_s):
+    """Console breakdown of where a direct sync spent its time.
+
+    Blender's side is staging (reading pixels, writing PNGs); push_layers.jsx
+    reports Photoshop's. Whatever is left is wscript start-up, COM and polling.
+    """
+    t = result.get('timings') or {}
+    ps_total = t.get('total_ms', 0) / 1000
+    parts = [f"total {total_s:.2f}s",
+             f"blender staging {stage_s:.2f}s",
+             f"photoshop {ps_total:.2f}s (plan {t.get('plan_ms', 0)}ms, "
+             f"apply {t.get('apply_ms', 0)}ms, save {t.get('save_ms', 0)}ms)",
+             f"launch+poll overhead {max(0.0, total_s - stage_s - ps_total):.2f}s"]
+    print("BPSD sync timings: " + ", ".join(parts))
+
+    per_layer = [f"{l.get('name')} {l.get('ms')}ms" for l in result.get('layers', []) if 'ms' in l]
+    if per_layer:
+        print("BPSD sync per layer: " + ", ".join(per_layer))
 
 
 def _fallback_status(reason, msg):

@@ -150,6 +150,12 @@ class BPSD_OT_save_channels(bpy.types.Operator):
         
         source_img.pixels.foreach_set(source_arr.ravel())
         source_img.pack()
+
+        # Rewritten and repacked in one go, so image_dirty_watcher never sees
+        # it dirty: drop the digest here, or a reload would treat the merged
+        # edit as matching the PSD and keep it out of sync silently.
+        if ui_ops.SRC_DIGEST in source_img:
+            del source_img[ui_ops.SRC_DIGEST]
         # source_img.is_dirty = True # Read-only
         
         # Mark property dirty to trigger save pick-up

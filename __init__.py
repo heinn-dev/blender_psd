@@ -590,6 +590,11 @@ def auto_sync_check():
     if ps_bridge.job_in_flight():
         return 0.5
 
+    # Everything below can reload, repack or remove layer images; never do
+    # that under a live paint stroke.
+    if ui_ops.paint_stroke_active():
+        return 0.5
+
     props = context.scene.bpsd_props
     path = props.active_psd_path
 
@@ -642,6 +647,14 @@ def auto_sync_check():
                     has_unsaved = True
                     break
 
+            # Unsaved work can also live on the layer list alone: a channel
+            # edit merged back, paint "saved" with Alt-S into the .blend, or a
+            # blend mode / opacity change. connect_psd rebuilds the list, so
+            # syncing now would silently drop those flags and overwrite them.
+            if not has_unsaved:
+                has_unsaved = any(item.is_bpsd_dirty or item.is_property_dirty
+                                  for item in props.layer_list)
+
             if has_unsaved:
                 print("BPSD: Photoshop file updated, but Auto-Sync skipped due to unsaved changes in Blender.")
                 props.last_known_mtime_str = str(current_mtime)
@@ -660,15 +673,24 @@ def auto_sync_check():
     return 1.0
 
 
+# The Photoshop status probe in flight, if any, and the conflict alert process
+# while it is still up in Photoshop.
+_status_probe = None
+_alert_proc = None
+STATUS_INTERVAL = 2.0
+PROBE_POLL_INTERVAL = 0.2
+
 def ps_status_check():
+    global _status_probe, _alert_proc
+
     context = bpy.context
     if not context.scene: return 3.0
 
-    # A direct-sync job keeps Photoshop busy until its save finishes, and the
-    # probe below is a blocking COM round trip - running it now would freeze
-    # Blender for the rest of the job. The job reports ps_was_dirty itself.
+    # A probe started now would just queue behind the sync job in Photoshop,
+    # and its answer would describe the document mid-push. The job reports
+    # ps_was_dirty itself.
     if ps_bridge.job_in_flight():
-        return 2.0
+        return STATUS_INTERVAL
 
     props = context.scene.bpsd_props
     path = props.active_psd_path
@@ -677,27 +699,53 @@ def ps_status_check():
         return 3.0
 
     # Only check if we are actually connected
-    if props.active_psd_image != 'NONE':
-        current_is_dirty = ui_ops.is_photoshop_file_unsaved(path)
-        
-        if current_is_dirty is not None:
-            # Check for conflict: Clean -> Dirty transition while Blender has changes
-            if current_is_dirty and not props.last_known_ps_dirty_state:
-                blender_is_dirty = False
-                for img in bpy.data.images:
-                    if img.get("bpsd_managed") and img.get("psd_path") == path and img.is_dirty:
-                        blender_is_dirty = True
-                        break
-                
-                if blender_is_dirty:
-                    print(f"BPSD: Conflict detected for {path}. Alerting Photoshop...")
-                    # Trigger the alert (fire and forget result, but it returns status too)
-                    ui_ops.is_photoshop_file_unsaved(path, trigger_alert=True)
+    if props.active_psd_image == 'NONE':
+        return STATUS_INTERVAL
 
+    # Our conflict alert is modal in Photoshop; every probe would just hang
+    # behind it until the user dismisses it.
+    if _alert_proc is not None:
+        if _alert_proc.poll() is None:
+            return STATUS_INTERVAL
+        _alert_proc = None
+
+    # The probe runs in the background and this timer only collects it, so
+    # Blender never waits on Photoshop: the blocking version cost ~100ms every
+    # 2s, and as long as Photoshop stayed busy.
+    if _status_probe is None:
+        _status_probe = ui_ops.StatusProbe(path)
+        return PROBE_POLL_INTERVAL
+
+    current_is_dirty = _status_probe.poll()
+    if current_is_dirty is ui_ops.PROBE_PENDING:
+        return PROBE_POLL_INTERVAL
+
+    probed_path = _status_probe.path
+    _status_probe = None
+
+    # The user switched files while the probe ran; its answer is for the old one.
+    if probed_path != path:
+        return PROBE_POLL_INTERVAL
+
+    if current_is_dirty is not None:
+        # Check for conflict: Clean -> Dirty transition while Blender has changes
+        if current_is_dirty and not props.last_known_ps_dirty_state:
+            blender_is_dirty = False
+            for img in bpy.data.images:
+                if img.get("bpsd_managed") and img.get("psd_path") == path and img.is_dirty:
+                    blender_is_dirty = True
+                    break
+
+            if blender_is_dirty:
+                print(f"BPSD: Conflict detected for {path}. Alerting Photoshop...")
+                _alert_proc = ui_ops.launch_status_alert(path)
+
+        if props.ps_is_dirty != current_is_dirty:
             props.ps_is_dirty = current_is_dirty
-            props.last_known_ps_dirty_state = current_is_dirty
+            ui_ops.tag_redraw_views(context)
+        props.last_known_ps_dirty_state = current_is_dirty
 
-    return 2.0
+    return STATUS_INTERVAL
 
 
 classes = (
@@ -782,6 +830,8 @@ def register():
     bpy.app.handlers.save_pre.append(bpsd_save_pre_handler)
 
 def unregister():
+    global _status_probe
+
     if bpsd_load_post_handler in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(bpsd_load_post_handler)
     if bpsd_save_pre_handler in bpy.app.handlers.save_pre:
@@ -806,6 +856,11 @@ def unregister():
         bpy.app.timers.unregister(ps_status_check)
     except:
         pass
+
+    # Nothing will collect it once the timer is gone.
+    if _status_probe is not None:
+        _status_probe.cancel()
+        _status_probe = None
 
 if __name__ == "__main__":
     register()

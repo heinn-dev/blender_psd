@@ -217,12 +217,20 @@ def _read_fail(job_dir):
         return "launch_failed"
 
 
-def start_poll(job_dir, on_done):
+def start_poll(job_dir, on_done, can_finish=None):
     """Watch a job without blocking Blender.
 
     on_done(result, reason) fires exactly once: reason is None on success.
+    A result also gets "seen_after_s", the time from launch until it appeared.
+
+    can_finish() is asked before an outcome is handed over. While it says no
+    (the user is mid-stroke, and on_done packs images or rewrites the PSD) the
+    job stays in flight and is asked again next tick, so auto_sync_check keeps
+    ignoring the save Photoshop just made.
     """
-    deadline = time.monotonic() + JOB_TIMEOUT
+    started = time.monotonic()
+    deadline = started + JOB_TIMEOUT
+    seen_after = None
 
     def finish(result, reason):
         _cleanup(job_dir)
@@ -233,21 +241,27 @@ def start_poll(job_dir, on_done):
             print(f"BPSD Bridge: result handler failed: {e}")
 
     def poll():
+        nonlocal seen_after
+
         result = _read_result(job_dir)
+        failure = _read_fail(job_dir) if result is None else None
+        timed_out = result is None and not failure and time.monotonic() > deadline
+
+        if result is None and not failure and not timed_out:
+            return POLL_INTERVAL
+
+        if seen_after is None:
+            seen_after = time.monotonic() - started
+
+        if can_finish is not None and not can_finish():
+            return POLL_INTERVAL
+
         if result is not None:
+            result["seen_after_s"] = seen_after
             finish(result, None if result.get("ok") else (result.get("reason") or "error"))
-            return None
-
-        failure = _read_fail(job_dir)
-        if failure:
-            finish(None, failure)
-            return None
-
-        if time.monotonic() > deadline:
-            finish(None, "timeout")
-            return None
-
-        return POLL_INTERVAL
+        else:
+            finish(None, failure or "timeout")
+        return None
 
     bpy.app.timers.register(poll, first_interval=POLL_INTERVAL)
 

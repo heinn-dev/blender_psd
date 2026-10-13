@@ -26,6 +26,12 @@ var bpsdSkipped = [];
 var bpsdErrors = [];
 var bpsdWasDirty = false;
 
+// Reported back so Blender can show where a sync spends its time.
+// ExtendScript is ES3: no Date.now().
+function bpsdNow() { return new Date().getTime(); }
+var bpsdStart = bpsdNow();
+var bpsdTimings = { plan_ms: 0, apply_ms: 0, save_ms: 0 };
+
 function sid(s) { return stringIDToTypeID(s); }
 
 function bpsdReadFile(path) {
@@ -67,9 +73,15 @@ function bpsdWriteResult(ok, reason) {
         var a = bpsdApplied[i];
         layers.push('{"name":"' + bpsdJsonEscape(a.name) + '","layer_id":' + a.id +
                     ',"matched_by":"' + a.how + '","is_mask":' + (a.isMask ? "true" : "false") +
-                    ',"props_only":' + (a.propsOnly ? "true" : "false") + '}');
+                    ',"props_only":' + (a.propsOnly ? "true" : "false") +
+                    ',"ms":' + (a.ms || 0) + '}');
     }
     parts.push('"layers":[' + layers.join(",") + ']');
+
+    parts.push('"timings":{"plan_ms":' + bpsdTimings.plan_ms +
+               ',"apply_ms":' + bpsdTimings.apply_ms +
+               ',"save_ms":' + bpsdTimings.save_ms +
+               ',"total_ms":' + (bpsdNow() - bpsdStart) + '}');
 
     var skips = [];
     for (var k = 0; k < bpsdSkipped.length; k++) {
@@ -393,7 +405,12 @@ var bpsdPlanned = [];
 function bpsdApplyAll() {
     for (var i = 0; i < bpsdPlanned.length; i++) {
         try {
+            var before = bpsdApplied.length;
+            var t0 = bpsdNow();
             bpsdApplyOne(bpsdPlanned[i]);
+            if (bpsdApplied.length > before) {
+                bpsdApplied[bpsdApplied.length - 1].ms = bpsdNow() - t0;
+            }
         } catch (e) {
             bpsdErrors.push((bpsdPlanned[i].layer.name || "?") + ": " + e);
             bpsdDeletePattern();
@@ -444,6 +461,7 @@ function bpsdMain() {
         // Plan first, without touching the document: entering suspendHistory
         // adds a history state and dirties the document even if nothing is
         // applied, so a job that turns out to be all skips must not enter it.
+        var tPlan = bpsdNow();
         for (var i = 0; i < bpsdJob.layers.length; i++) {
             try {
                 var item = bpsdPlanLayer(bpsdJob.layers[i]);
@@ -452,9 +470,12 @@ function bpsdMain() {
                 bpsdErrors.push((bpsdJob.layers[i].name || "?") + ": " + e);
             }
         }
+        bpsdTimings.plan_ms = bpsdNow() - tPlan;
 
         if (bpsdPlanned.length > 0) {
+            var tApply = bpsdNow();
             bpsdDoc.suspendHistory("BlenderPSD Sync", "bpsdApplyAll()");
+            bpsdTimings.apply_ms = bpsdNow() - tApply;
         }
 
         // Skips do not block the save, but if everything was skipped there is
@@ -462,7 +483,9 @@ function bpsdMain() {
         if (bpsdErrors.length === 0 && bpsdApplied.length > 0 && bpsdJob.save !== false) {
             // Photoshop's own save is also what regenerates the flattened
             // composite that Blender previews.
+            var tSave = bpsdNow();
             bpsdDoc.save();
+            bpsdTimings.save_ms = bpsdNow() - tSave;
         }
     } catch (e) {
         bpsdErrors.push("apply: " + e);
