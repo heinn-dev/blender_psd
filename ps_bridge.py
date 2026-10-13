@@ -1,7 +1,7 @@
 """Blender side of the direct-to-Photoshop layer push.
 
 Instead of rebuilding the whole PSD with photoshopapi and then making Photoshop
-close and reopen the document, changed layers are written out as PNGs and
+close and reopen the document, changed layers are stacked into an atlas PNG and
 push_layers.jsx drops them straight into the open document. Photoshop then
 saves once - which is also what regenerates the flattened composite Blender
 previews.
@@ -68,38 +68,60 @@ def _png_chunk(tag, data):
             + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
 
-def _write_rgba_png(path, arr):
-    """arr: (H, W, 4) uint8, top-left origin.
+class _PngStream:
+    """An RGBA PNG written a band of rows at a time, so an atlas never has to
+    exist in memory in one piece. The final size must be known up front.
 
     Written by hand because the addon only bundles photoshopapi - there is no
     pillow to lean on. The sRGB chunk matters: without it Photoshop can raise a
     missing-profile dialog on open and stall the whole silent workflow.
     """
-    h, w = arr.shape[:2]
 
-    raw = np.empty((h, w * 4 + 1), dtype=np.uint8)
-    raw[:, 0] = 0                      # filter type 0 (None) per scanline
-    raw[:, 1:] = arr.reshape(h, w * 4)
+    def __init__(self, path, width, height):
+        self.width = width
+        self.z = zlib.compressobj(PNG_COMPRESS_LEVEL)
+        self.f = open(path, "wb")
+        self.f.write(b"\x89PNG\r\n\x1a\n")
+        self.f.write(_png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)))
+        self.f.write(_png_chunk(b"sRGB", bytes([0])))
+        self.f.write(_png_chunk(b"gAMA", struct.pack(">I", 45455)))
 
-    with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n")
-        f.write(_png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)))
-        f.write(_png_chunk(b"sRGB", bytes([0])))
-        f.write(_png_chunk(b"gAMA", struct.pack(">I", 45455)))
-        f.write(_png_chunk(b"IDAT", zlib.compress(raw.tobytes(), PNG_COMPRESS_LEVEL)))
-        f.write(_png_chunk(b"IEND", b""))
+    def add_rows(self, arr):
+        """arr: (h, w, 4) uint8, top-left origin. Narrower rows are padded
+        with transparency out to the PNG's width."""
+        h, w = arr.shape[:2]
+        raw = np.zeros((h, self.width * 4 + 1), dtype=np.uint8)   # filter byte 0 (None) per scanline
+        raw[:, 1:w * 4 + 1] = arr.reshape(h, w * 4)
+        self._idat(self.z.compress(raw.tobytes()))
+
+    def close(self):
+        try:
+            self._idat(self.z.flush())
+            self.f.write(_png_chunk(b"IEND", b""))
+        finally:
+            self.f.close()
+
+    def _idat(self, data):
+        # Consecutive IDAT chunks form one zlib stream.
+        if data:
+            self.f.write(_png_chunk(b"IDAT", data))
 
 
 # ------------------------------------------------------------------ job build
 
-def _layer_spec(job_dir, index, update):
-    """Turn one update into a job spec, writing its PNG if it has pixels.
+def _has_alpha(pixels):
+    # The same float -> byte conversion as _prepare_blender_pixels, on alpha only.
+    return (np.asarray(pixels, dtype=np.float32)[3::4] * 255).astype(np.uint8).any()
+
+
+def _layer_spec(update):
+    """Turn one update into a job spec. Returns (spec, needs_image).
 
     Updates with no pixels are property-only (a blend mode or opacity change on
     a layer whose image is untouched); those carry no file and the JSX just sets
-    the properties.
+    the properties. Image placement is filled in by _write_atlases.
 
-    Masks reuse the same RGBA PNG: the addon already stores a mask as grey in
+    Masks reuse the same RGBA image: the addon already stores a mask as grey in
     all three colour channels with full alpha, so filling the mask channel with
     it picks up the right luminance.
     """
@@ -109,23 +131,17 @@ def _layer_spec(job_dir, index, update):
         "name": update.get("name") or "",
         "is_mask": bool(update.get("is_mask")),
     }
+    needs_image = False
 
     if update.get("pixels") is not None:
-        pixels = psd_engine._prepare_blender_pixels(
-            update["pixels"], update["width"], update["height"]
-        )
-
         # Photoshop refuses to define a pattern from a fully transparent
         # selection ("the selected area is empty"), so a cleared layer is sent
-        # as a clear instruction instead - no PNG, and no temp document opened
-        # in Photoshop at all. Masks are always written opaque, so this only
-        # ever applies to colour layers.
-        if not spec["is_mask"] and not pixels[:, :, 3].any():
+        # as a clear instruction instead, with no image at all. Masks are
+        # always written opaque, so this only ever applies to colour layers.
+        if not spec["is_mask"] and not _has_alpha(update["pixels"]):
             spec["clear"] = True
         else:
-            filename = f"{index}.png"
-            _write_rgba_png(os.path.join(job_dir, filename), pixels)
-            spec["file"] = filename
+            needs_image = True
 
     if update.get("blend_mode"):
         spec["blend_mode"] = update["blend_mode"]
@@ -133,7 +149,47 @@ def _layer_spec(job_dir, index, update):
     if update.get("opacity") is not None:
         spec["opacity"] = float(update["opacity"])
 
-    return spec
+    return spec, needs_image
+
+
+# Photoshop's per-side limit for a PSD is 30,000 px; an atlas is a PNG, but
+# staying under it keeps Photoshop off any large-document path. The pixel cap
+# bounds the one document Photoshop holds open while defining patterns.
+ATLAS_MAX_HEIGHT = 30000
+ATLAS_MAX_PIXELS = 64 * 1024 * 1024
+
+
+def _write_atlases(job_dir, items):
+    """Stack the layer images of a job into as few PNGs as the caps allow.
+
+    items: [(spec, update)]. Each spec gets the atlas `file` and its `rect`.
+    push_layers.jsx opens each atlas once and defines every pattern from its
+    rectangle - opening, closing and switching documents per layer was about
+    half of what a sync cost in Photoshop. Images are converted and compressed
+    one at a time, so peak memory stays at a single layer.
+    """
+    groups = []
+    for spec, update in items:
+        w, h = int(update["width"]), int(update["height"])
+        g = groups[-1] if groups else None
+        if g is None or g["h"] + h > ATLAS_MAX_HEIGHT or (g["h"] + h) * max(g["w"], w) > ATLAS_MAX_PIXELS:
+            g = {"w": 0, "h": 0, "items": []}
+            groups.append(g)
+        spec["rect"] = {"x": 0, "y": g["h"], "w": w, "h": h}
+        g["items"].append((spec, update))
+        g["h"] += h
+        g["w"] = max(g["w"], w)
+
+    for n, g in enumerate(groups):
+        name = f"atlas_{n}.png"
+        png = _PngStream(os.path.join(job_dir, name), g["w"], g["h"])
+        try:
+            for spec, update in g["items"]:
+                png.add_rows(psd_engine._prepare_blender_pixels(
+                    update["pixels"], update["width"], update["height"]))
+                spec["file"] = name
+        finally:
+            png.close()
 
 
 def push_updates(psd_path, updates, canvas_w, canvas_h, require_clean=False):
@@ -146,7 +202,14 @@ def push_updates(psd_path, updates, canvas_w, canvas_h, require_clean=False):
         job_dir = os.path.join(root, job_id)
         os.makedirs(job_dir)
 
-        layers = [_layer_spec(job_dir, i, u) for i, u in enumerate(updates)]
+        layers = []
+        needs_images = []
+        for update in updates:
+            spec, needs_image = _layer_spec(update)
+            layers.append(spec)
+            if needs_image:
+                needs_images.append((spec, update))
+        _write_atlases(job_dir, needs_images)
 
         if not layers:
             shutil.rmtree(job_dir, ignore_errors=True)

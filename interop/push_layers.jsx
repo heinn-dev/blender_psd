@@ -4,12 +4,12 @@
 // instead of Blender rewriting the whole PSD and Photoshop reloading it.
 //
 // Per layer: select it, Select All, Clear, then fill with a pattern defined
-// from the PNG Blender wrote. Compositing an opaque-free layer against a
-// pattern reproduces the pixels including alpha, and because the layer is never
-// created or destroyed its id, name, blend mode, opacity, mask and effects all
-// survive. Merging a pasted layer down would lose most of that.
+// from its rectangle of the atlas PNG Blender wrote. Filling an emptied layer
+// with a pattern reproduces the pixels including alpha, and because the layer
+// is never created or destroyed its id, name, blend mode, opacity, mask and
+// effects all survive. Merging a pasted layer down would lose most of that.
 //
-// arguments[0] = job folder containing job.json and the layer PNGs
+// arguments[0] = job folder containing job.json and the atlas PNG(s)
 //
 // NOTE: `arguments` only exists at script scope, so read it before any function.
 
@@ -30,7 +30,7 @@ var bpsdWasDirty = false;
 // ExtendScript is ES3: no Date.now().
 function bpsdNow() { return new Date().getTime(); }
 var bpsdStart = bpsdNow();
-var bpsdTimings = { plan_ms: 0, apply_ms: 0, save_ms: 0 };
+var bpsdTimings = { plan_ms: 0, apply_ms: 0, save_ms: 0, define_ms: 0, open_ms: 0, close_ms: 0 };
 
 // Per-step breakdown for the layer being applied (open_png, fill, ...), so a
 // slow layer shows which Photoshop operation is costing the time.
@@ -94,6 +94,9 @@ function bpsdWriteResult(ok, reason) {
     parts.push('"timings":{"plan_ms":' + bpsdTimings.plan_ms +
                ',"apply_ms":' + bpsdTimings.apply_ms +
                ',"save_ms":' + bpsdTimings.save_ms +
+               ',"define_ms":' + bpsdTimings.define_ms +
+               ',"open_ms":' + bpsdTimings.open_ms +
+               ',"close_ms":' + bpsdTimings.close_ms +
                ',"total_ms":' + (bpsdNow() - bpsdStart) + '}');
 
     var skips = [];
@@ -156,41 +159,93 @@ function bpsdResolveLayer(doc, spec) {
 // ---------------------------------------------------------------- pattern
 
 /*
- * The source document is closed in a finally: Define Pattern throws on a fully
- * transparent selection ("the selected area is empty"), and without this the
- * temp document was left open in Photoshop whenever that happened.
+ * Every pattern a job needs is defined up front, before any layer is touched.
+ * Blender stacks a job's layer images into an atlas PNG: specs share its
+ * `file` and each names its `rect` (no rect means the whole file). Photoshop
+ * then opens and closes one document per atlas instead of one per layer -
+ * that open/close/switch round trip was ~500ms of the ~1s each layer cost.
  *
- * Blender flags fully transparent layers as `clear` so they never reach here,
- * but any other Define Pattern failure must not leak a document either.
+ * Source documents are closed in a finally: Define Pattern throws on a fully
+ * transparent selection ("the selected area is empty"), and a throw must not
+ * leak a document. Blender sends fully transparent layers as `clear` instead.
  */
-function bpsdDefinePattern(pngPath) {
-    var src = null;
-    var t = bpsdNow();
-    try {
-        src = app.open(new File(pngPath));
-        app.activeDocument = src;
-        t = bpsdMark("open_png", t);
-        src.selection.selectAll();
+function bpsdSelectRect(rect) {
+    var d = new ActionDescriptor();
+    var r = new ActionReference();
+    r.putProperty(cTID("Chnl"), cTID("fsel"));
+    d.putReference(cTID("null"), r);
+    var box = new ActionDescriptor();
+    box.putUnitDouble(cTID("Top "), cTID("#Pxl"), rect.y);
+    box.putUnitDouble(cTID("Left"), cTID("#Pxl"), rect.x);
+    box.putUnitDouble(cTID("Btom"), cTID("#Pxl"), rect.y + rect.h);
+    box.putUnitDouble(cTID("Rght"), cTID("#Pxl"), rect.x + rect.w);
+    d.putObject(cTID("T   "), cTID("Rctn"), box);
+    executeAction(cTID("setd"), d, DialogModes.NO);
+}
 
-        var d = new ActionDescriptor();
-        var r = new ActionReference();
-        r.putClass(sid("pattern"));
-        d.putReference(sid("null"), r);
+function bpsdMakePattern(name) {
+    var d = new ActionDescriptor();
+    var r = new ActionReference();
+    r.putClass(sid("pattern"));
+    d.putReference(sid("null"), r);
 
-        var r2 = new ActionReference();
-        r2.putProperty(sid("selectionClass"), sid("selection"));
-        r2.putEnumerated(sid("document"), sid("ordinal"), sid("targetEnum"));
-        d.putReference(sid("using"), r2);
-        d.putString(sid("name"), BPSD_PATTERN);
+    var r2 = new ActionReference();
+    r2.putProperty(sid("selectionClass"), sid("selection"));
+    r2.putEnumerated(sid("document"), sid("ordinal"), sid("targetEnum"));
+    d.putReference(sid("using"), r2);
+    d.putString(sid("name"), name);
 
-        executeAction(sid("make"), d, DialogModes.NO);
-        src.selection.deselect();
-        t = bpsdMark("define_pattern", t);
-    } finally {
-        if (src) {
-            try { src.close(SaveOptions.DONOTSAVECHANGES); } catch (e) {}
+    executeAction(sid("make"), d, DialogModes.NO);
+}
+
+// An item whose pattern cannot be made is marked failed, and nothing of it is
+// applied - not even its blend mode or opacity.
+function bpsdDefineAll(planned) {
+    var sources = [];
+    var byFile = {};
+    for (var i = 0; i < planned.length; i++) {
+        var item = planned[i];
+        if (!item.fill) continue;
+        var file = item.spec.file;
+        if (!byFile[file]) { byFile[file] = { file: file, items: [] }; sources.push(byFile[file]); }
+        byFile[file].items.push(item);
+    }
+
+    for (var s = 0; s < sources.length; s++) {
+        var src = null;
+        var items = sources[s].items;
+        try {
+            var t = bpsdNow();
+            src = app.open(new File(BPSD_JOB_DIR + "/" + sources[s].file));
+            bpsdTimings.open_ms += bpsdNow() - t;
+
+            for (var k = 0; k < items.length; k++) {
+                var it = items[k];
+                var t0 = bpsdNow();
+                try {
+                    if (it.spec.rect) bpsdSelectRect(it.spec.rect); else bpsdSetSelection(true);
+                    bpsdMakePattern(it.pattern);
+                    it.patternLive = true;
+                    it.defineMs = bpsdNow() - t0;
+                } catch (e) {
+                    bpsdErrors.push(it.layer.name + ": " + e);
+                    it.failed = true;
+                }
+            }
+        } catch (e) {
+            for (var m = 0; m < items.length; m++) {
+                if (!items[m].patternLive) {
+                    items[m].failed = true;
+                    bpsdErrors.push(items[m].layer.name + ": " + e);
+                }
+            }
+        } finally {
+            if (src) {
+                var tc = bpsdNow();
+                try { src.close(SaveOptions.DONOTSAVECHANGES); } catch (e2) {}
+                bpsdTimings.close_ms += bpsdNow() - tc;
+            }
         }
-        bpsdMark("close_png", t);
     }
 }
 
@@ -204,12 +259,12 @@ function bpsdLayerIsEmpty(layer) {
     }
 }
 
-function bpsdFillPattern() {
+function bpsdFillPattern(name) {
     var d = new ActionDescriptor();
     d.putEnumerated(sid("using"), sid("fillContents"), sid("pattern"));
 
     var p = new ActionDescriptor();
-    p.putString(sid("name"), BPSD_PATTERN);
+    p.putString(sid("name"), name);
     d.putObject(sid("pattern"), sid("pattern"), p);
 
     d.putUnitDouble(sid("opacity"), sid("percentUnit"), 100);
@@ -218,14 +273,25 @@ function bpsdFillPattern() {
     executeAction(sid("fill"), d, DialogModes.NO);
 }
 
-function bpsdDeletePattern() {
+function bpsdDeletePattern(item) {
+    if (!item.patternLive) return;
+    item.patternLive = false;
     try {
         var d = new ActionDescriptor();
         var r = new ActionReference();
-        r.putName(sid("pattern"), BPSD_PATTERN);
+        r.putName(sid("pattern"), item.pattern);
         d.putReference(sid("null"), r);
         executeAction(sid("delete"), d, DialogModes.NO);
     } catch (e) {}
+}
+
+function bpsdSelectLayer(layer) {
+    var r = new ActionReference();
+    r.putIdentifier(cTID("Lyr "), layer.id);
+    var d = new ActionDescriptor();
+    d.putReference(cTID("null"), r);
+    d.putBoolean(cTID("MkVs"), false);
+    executeAction(cTID("slct"), d, DialogModes.NO);
 }
 
 function bpsdSelectMaskChannel() {
@@ -259,6 +325,28 @@ function bpsdLayerIsUnlocked(layer) {
         return false;
     }
 }
+
+function cTID(s) { return charIDToTypeID(s); }
+
+// Target the layer's pixels (the RGB composite), not its mask.
+function bpsdSelectComposite() {
+    var r = new ActionReference();
+    r.putEnumerated(cTID("Chnl"), cTID("Chnl"), cTID("RGB "));
+    var d = new ActionDescriptor();
+    d.putReference(cTID("null"), r);
+    executeAction(cTID("slct"), d, DialogModes.NO);
+}
+
+function bpsdSetSelection(toAll) {
+    var d = new ActionDescriptor();
+    var r = new ActionReference();
+    r.putProperty(cTID("Chnl"), cTID("fsel"));
+    d.putReference(cTID("null"), r);
+    d.putEnumerated(cTID("T   "), cTID("Ordn"), cTID(toAll ? "Al  " : "None"));
+    executeAction(cTID("setd"), d, DialogModes.NO);
+}
+
+function bpsdClearSelection() { executeAction(cTID("Dlt "), undefined, DialogModes.NO); }
 
 function bpsdHasMask(layer) {
     try {
@@ -379,8 +467,6 @@ function bpsdApplyOne(item) {
     // fail, and doing it first keeps a failed layer entirely untouched rather
     // than leaving it with a new blend mode but its old pixels. Only opens a
     // document when there is something to define a pattern from.
-    if (item.fill) bpsdDefinePattern(BPSD_JOB_DIR + "/" + spec.file);
-
     var t = bpsdNow();
     if (item.props.blend !== null) layer.blendMode = item.props.blend;
     if (item.props.opacity !== null) layer.opacity = item.props.opacity;
@@ -394,9 +480,8 @@ function bpsdApplyOne(item) {
         return;
     }
 
-    app.activeDocument = bpsdDoc;
-    bpsdDoc.activeLayer = layer;
-    t = bpsdMark("activate_doc", t);
+    bpsdSelectLayer(layer);
+    t = bpsdMark("select_layer", t);
 
     if (!bpsdLayerIsUnlocked(layer)) {
         try {
@@ -408,10 +493,10 @@ function bpsdApplyOne(item) {
     t = bpsdMark("unlock", t);
 
     if (item.clear) {
-        bpsdDoc.activeChannels = bpsdDoc.componentChannels;
-        bpsdDoc.selection.selectAll();
-        bpsdDoc.selection.clear();
-        bpsdDoc.selection.deselect();
+        bpsdSelectComposite();
+        bpsdSetSelection(true);
+        bpsdClearSelection();
+        bpsdSetSelection(false);
         bpsdMark("clear", t);
 
         bpsdApplied.push({
@@ -423,28 +508,28 @@ function bpsdApplyOne(item) {
 
     if (spec.is_mask) {
         bpsdSelectMaskChannel();
-        bpsdDoc.selection.selectAll();
+        bpsdSetSelection(true);
         t = bpsdMark("select", t);
         // A mask has no alpha, so the opaque pattern overwrites it outright.
-        bpsdFillPattern();
+        bpsdFillPattern(item.pattern);
         t = bpsdMark("fill", t);
-        bpsdDoc.selection.deselect();
-        bpsdDoc.activeChannels = bpsdDoc.componentChannels;
+        bpsdSetSelection(false);
+        bpsdSelectComposite();
         t = bpsdMark("deselect", t);
     } else {
         // Target pixels, not the mask, or Clear would wipe the mask instead.
-        bpsdDoc.activeChannels = bpsdDoc.componentChannels;
-        bpsdDoc.selection.selectAll();
+        bpsdSelectComposite();
+        bpsdSetSelection(true);
         t = bpsdMark("select", t);
-        bpsdDoc.selection.clear();
+        bpsdClearSelection();
         t = bpsdMark("clear", t);
-        bpsdFillPattern();
+        bpsdFillPattern(item.pattern);
         t = bpsdMark("fill", t);
-        bpsdDoc.selection.deselect();
+        bpsdSetSelection(false);
         t = bpsdMark("deselect", t);
     }
 
-    bpsdDeletePattern();
+    bpsdDeletePattern(item);
     bpsdMark("delete_pattern", t);
 
     bpsdApplied.push({
@@ -459,22 +544,37 @@ function bpsdApplyOne(item) {
 var bpsdPlanned = [];
 
 function bpsdApplyAll() {
+    for (var p = 0; p < bpsdPlanned.length; p++) bpsdPlanned[p].pattern = BPSD_PATTERN + "_" + p;
+
+    var td = bpsdNow();
+    bpsdDefineAll(bpsdPlanned);
+    app.activeDocument = bpsdDoc;
+    bpsdTimings.define_ms = bpsdNow() - td;
+
     for (var i = 0; i < bpsdPlanned.length; i++) {
+        var item = bpsdPlanned[i];
+        if (item.failed) continue;
         try {
             var before = bpsdApplied.length;
             var t0 = bpsdNow();
             bpsdSteps = {};
-            bpsdApplyOne(bpsdPlanned[i]);
+            if (item.defineMs) bpsdSteps.define_pattern = item.defineMs;
+            bpsdApplyOne(item);
             if (bpsdApplied.length > before) {
-                bpsdApplied[bpsdApplied.length - 1].ms = bpsdNow() - t0;
+                bpsdApplied[bpsdApplied.length - 1].ms = bpsdNow() - t0 + (item.defineMs || 0);
                 bpsdApplied[bpsdApplied.length - 1].steps = bpsdSteps;
             }
             bpsdSteps = null;
         } catch (e) {
-            bpsdErrors.push((bpsdPlanned[i].layer.name || "?") + ": " + e);
-            bpsdDeletePattern();
+            bpsdErrors.push((item.layer.name || "?") + ": " + e);
         }
+        bpsdDeletePattern(item);
     }
+}
+
+// Patterns must never outlive the job, whatever threw on the way.
+function bpsdDeleteAllPatterns() {
+    for (var i = 0; i < bpsdPlanned.length; i++) bpsdDeletePattern(bpsdPlanned[i]);
 }
 
 // ---------------------------------------------------------------- main
@@ -533,7 +633,11 @@ function bpsdMain() {
 
         if (bpsdPlanned.length > 0) {
             var tApply = bpsdNow();
-            bpsdDoc.suspendHistory("BlenderPSD Sync", "bpsdApplyAll()");
+            try {
+                bpsdDoc.suspendHistory("BlenderPSD Sync", "bpsdApplyAll()");
+            } finally {
+                bpsdDeleteAllPatterns();
+            }
             bpsdTimings.apply_ms = bpsdNow() - tApply;
         }
 

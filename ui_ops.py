@@ -773,7 +773,8 @@ def _log_sync_timings(result, stage_s, total_s):
     parts = [f"total {total_s:.2f}s",
              f"blender staging {stage_s:.2f}s",
              f"photoshop {ps_total:.2f}s (plan {t.get('plan_ms', 0)}ms, "
-             f"apply {t.get('apply_ms', 0)}ms, save {t.get('save_ms', 0)}ms)",
+             f"apply {t.get('apply_ms', 0)}ms incl. atlas open {t.get('open_ms', 0)}ms "
+             f"+ close {t.get('close_ms', 0)}ms, save {t.get('save_ms', 0)}ms)",
              f"launch+poll overhead {max(0.0, total_s - stage_s - ps_total):.2f}s"]
     print("BPSD sync timings: " + ", ".join(parts))
 

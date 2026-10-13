@@ -215,7 +215,17 @@ def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mas
 
     # --- COLOR PATH ---
     else:
-        planar_data = layer.get_image_data()
+        try:
+            planar_data = layer.get_image_data()
+        except ValueError as e:
+            # A masked layer whose pixels were cleared: Photoshop writes empty
+            # pixel channels, and photoshopapi sizes them from the mask's bounds
+            # and refuses ("...expected these to sum up to 0..."). Read it as
+            # the empty layer it is; anything else is a real error.
+            if layer.has_mask() and "sum up to 0" in str(e):
+                planar_data = {}
+            else:
+                raise
 
         if not planar_data:
             digest = _source_digest(f"empty|{target_w}x{target_h}", [])
