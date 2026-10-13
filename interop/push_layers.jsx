@@ -236,6 +236,30 @@ function bpsdSelectMaskChannel() {
     executeAction(charIDToTypeID("slct"), d, DialogModes.NO);
 }
 
+/*
+ * True only when the lock state was read and nothing that blocks Clear/Fill is
+ * set. One ActionManager get is cheap; the three DOM lock setters it lets us
+ * skip cost ~110ms per layer even when they change nothing. Anything
+ * unexpected returns false, which just means "unlock as before".
+ */
+function bpsdLayerIsUnlocked(layer) {
+    try {
+        var r = new ActionReference();
+        r.putIdentifier(charIDToTypeID("Lyr "), layer.id);
+        var desc = executeActionGet(r);
+        if (!desc.hasKey(sid("layerLocking"))) return false;
+
+        var lk = desc.getObjectValue(sid("layerLocking"));
+        var keys = ["protectAll", "protectComposite", "protectTransparency"];
+        for (var i = 0; i < keys.length; i++) {
+            if (!lk.hasKey(sid(keys[i])) || lk.getBoolean(sid(keys[i]))) return false;
+        }
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
 function bpsdHasMask(layer) {
     try {
         var r = new ActionReference();
@@ -374,11 +398,13 @@ function bpsdApplyOne(item) {
     bpsdDoc.activeLayer = layer;
     t = bpsdMark("activate_doc", t);
 
-    try {
-        layer.allLocked = false;
-        layer.pixelsLocked = false;
-        layer.transparentPixelsLocked = false;
-    } catch (e) {}
+    if (!bpsdLayerIsUnlocked(layer)) {
+        try {
+            layer.allLocked = false;
+            layer.pixelsLocked = false;
+            layer.transparentPixelsLocked = false;
+        } catch (e) {}
+    }
     t = bpsdMark("unlock", t);
 
     if (item.clear) {
