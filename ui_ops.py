@@ -777,9 +777,17 @@ def _log_sync_timings(result, stage_s, total_s):
              f"launch+poll overhead {max(0.0, total_s - stage_s - ps_total):.2f}s"]
     print("BPSD sync timings: " + ", ".join(parts))
 
-    per_layer = [f"{l.get('name')} {l.get('ms')}ms" for l in result.get('layers', []) if 'ms' in l]
-    if per_layer:
-        print("BPSD sync per layer: " + ", ".join(per_layer))
+    for l in result.get('layers', []):
+        if 'ms' not in l:
+            continue
+        label = f"{l.get('name')}{' [mask]' if l.get('is_mask') else ''}"
+        steps = l.get('steps') or {}
+        # Slowest first; "other" is what no step accounted for (DOM reads etc.).
+        parts = [f"{k} {v}" for k, v in sorted(steps.items(), key=lambda kv: -kv[1])]
+        other = l['ms'] - sum(steps.values())
+        if steps and other > 0:
+            parts.append(f"other {other}")
+        print(f"BPSD sync layer {label}: {l['ms']}ms" + (f" ({', '.join(parts)})" if parts else ""))
 
 
 def _fallback_status(reason, msg):

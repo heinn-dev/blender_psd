@@ -32,6 +32,15 @@ function bpsdNow() { return new Date().getTime(); }
 var bpsdStart = bpsdNow();
 var bpsdTimings = { plan_ms: 0, apply_ms: 0, save_ms: 0 };
 
+// Per-step breakdown for the layer being applied (open_png, fill, ...), so a
+// slow layer shows which Photoshop operation is costing the time.
+var bpsdSteps = null;
+function bpsdMark(step, since) {
+    var now = bpsdNow();
+    if (bpsdSteps) bpsdSteps[step] = (bpsdSteps[step] || 0) + (now - since);
+    return now;
+}
+
 function sid(s) { return stringIDToTypeID(s); }
 
 function bpsdReadFile(path) {
@@ -71,10 +80,14 @@ function bpsdWriteResult(ok, reason) {
     var layers = [];
     for (var i = 0; i < bpsdApplied.length; i++) {
         var a = bpsdApplied[i];
+        var steps = [];
+        for (var s in a.steps) {
+            if (a.steps.hasOwnProperty(s)) steps.push('"' + s + '":' + a.steps[s]);
+        }
         layers.push('{"name":"' + bpsdJsonEscape(a.name) + '","layer_id":' + a.id +
                     ',"matched_by":"' + a.how + '","is_mask":' + (a.isMask ? "true" : "false") +
                     ',"props_only":' + (a.propsOnly ? "true" : "false") +
-                    ',"ms":' + (a.ms || 0) + '}');
+                    ',"ms":' + (a.ms || 0) + ',"steps":{' + steps.join(",") + '}}');
     }
     parts.push('"layers":[' + layers.join(",") + ']');
 
@@ -152,9 +165,11 @@ function bpsdResolveLayer(doc, spec) {
  */
 function bpsdDefinePattern(pngPath) {
     var src = null;
+    var t = bpsdNow();
     try {
         src = app.open(new File(pngPath));
         app.activeDocument = src;
+        t = bpsdMark("open_png", t);
         src.selection.selectAll();
 
         var d = new ActionDescriptor();
@@ -170,10 +185,12 @@ function bpsdDefinePattern(pngPath) {
 
         executeAction(sid("make"), d, DialogModes.NO);
         src.selection.deselect();
+        t = bpsdMark("define_pattern", t);
     } finally {
         if (src) {
             try { src.close(SaveOptions.DONOTSAVECHANGES); } catch (e) {}
         }
+        bpsdMark("close_png", t);
     }
 }
 
@@ -340,8 +357,10 @@ function bpsdApplyOne(item) {
     // document when there is something to define a pattern from.
     if (item.fill) bpsdDefinePattern(BPSD_JOB_DIR + "/" + spec.file);
 
+    var t = bpsdNow();
     if (item.props.blend !== null) layer.blendMode = item.props.blend;
     if (item.props.opacity !== null) layer.opacity = item.props.opacity;
+    t = bpsdMark("props", t);
 
     if (!item.fill && !item.clear) {
         bpsdApplied.push({
@@ -353,18 +372,21 @@ function bpsdApplyOne(item) {
 
     app.activeDocument = bpsdDoc;
     bpsdDoc.activeLayer = layer;
+    t = bpsdMark("activate_doc", t);
 
     try {
         layer.allLocked = false;
         layer.pixelsLocked = false;
         layer.transparentPixelsLocked = false;
     } catch (e) {}
+    t = bpsdMark("unlock", t);
 
     if (item.clear) {
         bpsdDoc.activeChannels = bpsdDoc.componentChannels;
         bpsdDoc.selection.selectAll();
         bpsdDoc.selection.clear();
         bpsdDoc.selection.deselect();
+        bpsdMark("clear", t);
 
         bpsdApplied.push({
             name: layer.name, id: layer.id, how: item.how,
@@ -376,20 +398,28 @@ function bpsdApplyOne(item) {
     if (spec.is_mask) {
         bpsdSelectMaskChannel();
         bpsdDoc.selection.selectAll();
+        t = bpsdMark("select", t);
         // A mask has no alpha, so the opaque pattern overwrites it outright.
         bpsdFillPattern();
+        t = bpsdMark("fill", t);
         bpsdDoc.selection.deselect();
         bpsdDoc.activeChannels = bpsdDoc.componentChannels;
+        t = bpsdMark("deselect", t);
     } else {
         // Target pixels, not the mask, or Clear would wipe the mask instead.
         bpsdDoc.activeChannels = bpsdDoc.componentChannels;
         bpsdDoc.selection.selectAll();
+        t = bpsdMark("select", t);
         bpsdDoc.selection.clear();
+        t = bpsdMark("clear", t);
         bpsdFillPattern();
+        t = bpsdMark("fill", t);
         bpsdDoc.selection.deselect();
+        t = bpsdMark("deselect", t);
     }
 
     bpsdDeletePattern();
+    bpsdMark("delete_pattern", t);
 
     bpsdApplied.push({
         name: layer.name,
@@ -407,10 +437,13 @@ function bpsdApplyAll() {
         try {
             var before = bpsdApplied.length;
             var t0 = bpsdNow();
+            bpsdSteps = {};
             bpsdApplyOne(bpsdPlanned[i]);
             if (bpsdApplied.length > before) {
                 bpsdApplied[bpsdApplied.length - 1].ms = bpsdNow() - t0;
+                bpsdApplied[bpsdApplied.length - 1].steps = bpsdSteps;
             }
+            bpsdSteps = null;
         } catch (e) {
             bpsdErrors.push((bpsdPlanned[i].layer.name || "?") + ": " + e);
             bpsdDeletePattern();
