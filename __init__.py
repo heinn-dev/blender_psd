@@ -193,7 +193,7 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
         if props.is_applying_update: return
 
         try:
-            bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT')
+            bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT', wire_material=False)
         except:
             pass
 
@@ -478,7 +478,7 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
 
             if stored_sig != props.structure_signature:
                 print("BPSD: Structure changed, regenerating nodes...")
-                bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT')
+                bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT', wire_material=False)
             else:
                 print("BPSD: Structure match, updating node values...")
                 bpy.ops.bpsd.update_psd_nodes('EXEC_DEFAULT')
@@ -573,7 +573,14 @@ class BPSD_OT_toggle_output_mode(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# (mtime, size) of a change on disk that auto_sync_check has seen but not acted
+# on yet, and how soon it looks again to see whether the file has settled.
+_pending_disk_change = None
+SETTLE_INTERVAL = 0.5
+
 def auto_sync_check():
+    global _pending_disk_change
+
     context = bpy.context
     if not context.scene: return 1.0
 
@@ -608,14 +615,27 @@ def auto_sync_check():
     #                     break
 
     try:
-        current_mtime = os.path.getmtime(path)
+        st = os.stat(path)
+        current_mtime = st.st_mtime
 
         try:
             stored_mtime = float(props.last_known_mtime_str)
         except ValueError:
             stored_mtime = 0.0
 
-        if abs(current_mtime - stored_mtime) > 0.01:
+        if abs(current_mtime - stored_mtime) <= 0.01:
+            _pending_disk_change = None
+
+        else:
+            # Act only once the file has stopped changing. The mtime moves as
+            # soon as Photoshop starts writing, and photoshopapi is native
+            # code: handed a half-written PSD it may crash rather than raise.
+            change = (current_mtime, st.st_size)
+            if change != _pending_disk_change:
+                _pending_disk_change = change
+                return SETTLE_INTERVAL
+            _pending_disk_change = None
+
             has_unsaved = False
             for img in bpy.data.images:
                 if img.get("bpsd_managed") and img.get("psd_path") == path and img.is_dirty:

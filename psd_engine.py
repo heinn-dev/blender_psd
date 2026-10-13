@@ -1,5 +1,10 @@
+import zlib
 import numpy as np
 import photoshopapi as psapi
+
+# Returned in place of pixels when a layer's source data still matches the
+# digest the caller already has, so it can skip the upload and the repack.
+UNCHANGED = object()
 
 def read_file(path):
     try:
@@ -142,21 +147,60 @@ def paste_to_canvas(canvas, source_arr, canvas_w, canvas_h, offset_x, offset_y):
     if dst_x2 > dst_x1 and dst_y2 > dst_y1:
         canvas[dst_y1:dst_y2, dst_x1:dst_x2] = source_arr[src_y1:src_y2, src_x1:src_x2]
 
-def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mask, layer_id=0):
+def _source_digest(header, arrays):
+    """Fingerprint of a layer's raw channel data plus whatever places it on the
+    canvas. A hex string because ID properties only hold signed 32-bit ints."""
+    crc = zlib.crc32(header.encode())
+    for arr in arrays:
+        crc = zlib.crc32(np.ascontiguousarray(arr), crc)
+    return f"{crc:08x}"
+
+def _to_blender_pixels(channels, target_w, target_h):
+    """Four (H, W) canvases, top-left origin -> flat float32 RGBA, bottom-left.
+
+    None for a channel means fully opaque. Fills one preallocated buffer: the
+    old stack / astype / divide / flatten chain made three full-size float
+    copies per layer (~800MB at 4096^2).
+    """
+    out = np.empty((target_h, target_w, 4), dtype=np.float32)
+    for i, ch in enumerate(channels):
+        if ch is None:
+            out[:, :, i] = 1.0
+        else:
+            np.divide(ch[::-1], 255.0, out=out[:, :, i], dtype=np.float32)
+    return out.reshape(-1)
+
+def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mask, layer_id=0, known_digest=None):
+    """Returns (pixels, digest).
+
+    pixels is None when the layer is missing, and UNCHANGED when its source
+    data still matches known_digest - checking costs a CRC over data already
+    in memory, far less than rebuilding, uploading and repacking the image.
+    """
     layer = get_layer(layered_file, layer_id, layer_path)
-    if not layer: return None
+    if not layer: return None, None
 
     # --- MASK PATH ---
     if fetch_mask:
         mask_bg = getattr(layer, 'mask_default_color', 255)
-        canvas = np.full((target_h, target_w), mask_bg, dtype=np.uint8)
 
         try:
             mask_arr = layer.mask
         except:
             mask_arr = None
 
-        if mask_arr is not None and mask_arr.size > 0:
+        has_mask_data = mask_arr is not None and mask_arr.size > 0
+
+        header = f"mask|{target_w}x{target_h}|{mask_bg}"
+        if has_mask_data:
+            header += f"|{mask_arr.shape}|{layer.mask_position.x},{layer.mask_position.y}"
+        digest = _source_digest(header, [mask_arr] if has_mask_data else [])
+        if digest == known_digest:
+            return UNCHANGED, digest
+
+        canvas = np.full((target_h, target_w), mask_bg, dtype=np.uint8)
+
+        if has_mask_data:
             mh, mw = mask_arr.shape
             center_x = layer.mask_position.x
             center_y = layer.mask_position.y
@@ -165,17 +209,24 @@ def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mas
 
             paste_to_canvas(canvas, mask_arr, target_w, target_h, mask_left, mask_top)
 
-        canvas = np.flipud(canvas)
-        ones = np.full_like(canvas, 255)
-        img_stack = np.stack([canvas, canvas, canvas, ones], axis=-1)
-        return (img_stack.astype(np.float32) / 255.0).flatten()
+        return _to_blender_pixels([canvas, canvas, canvas, None], target_w, target_h), digest
 
     # --- COLOR PATH ---
     else:
         planar_data = layer.get_image_data()
 
         if not planar_data:
-            return np.zeros(target_w * target_h * 4, dtype=np.float32)
+            digest = _source_digest(f"empty|{target_w}x{target_h}", [])
+            if digest == known_digest:
+                return UNCHANGED, digest
+            return np.zeros(target_w * target_h * 4, dtype=np.float32), digest
+
+        keys = sorted(planar_data.keys())
+        header = (f"color|{target_w}x{target_h}|{layer.width}x{layer.height}"
+                  f"|{layer.center_x},{layer.center_y}|{keys}")
+        digest = _source_digest(header, [planar_data[k] for k in keys])
+        if digest == known_digest:
+            return UNCHANGED, digest
 
         first_key = next(iter(planar_data))
         dtype = planar_data[first_key].dtype
@@ -204,44 +255,46 @@ def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mas
             opaque_block = np.full((l_h, l_w), fill_val, dtype=dtype)
             paste_to_canvas(c_a, opaque_block, target_w, target_h, layer_left, layer_top)
 
-        img_stack = np.stack([c_r, c_g, c_b, c_a], axis=-1)
-        img_stack = np.flipud(img_stack)
-
-        return (img_stack.astype(np.float32) / 255.0).flatten()
+        return _to_blender_pixels([c_r, c_g, c_b, c_a], target_w, target_h), digest
 
 
 def read_layer(psd_path, layer_path, target_w, target_h, fetch_mask=False, layer_id=0):
+    """Returns (pixels, width, height, digest); pixels is None on failure."""
     try:
         layered_file = psapi.LayeredFile.read(psd_path)
-        flat_data = _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mask, layer_id)
-        if flat_data is None: return None, 0, 0
-        return flat_data, target_w, target_h
+        flat_data, digest = _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mask, layer_id)
+        if flat_data is None: return None, 0, 0, None
+        return flat_data, target_w, target_h, digest
     except Exception as e:
         print(f"BPSD Read Error: {e}")
-        return None, 0, 0
+        return None, 0, 0, None
 
 def read_all_layers(psd_path, requests):
-    results = {}
+    """Yield (request, pixels, digest) for each layer that could be read.
+
+    A generator so each float buffer can be handed to Blender and dropped
+    before the next one is built: collecting them all first held ~270MB per
+    4096^2 layer at once. pixels is UNCHANGED when the request's known_digest
+    still matches. A layer that fails to read is skipped rather than failing
+    the whole batch.
+    """
     try:
         layered_file = psapi.LayeredFile.read(psd_path)
-
-        for req in requests:
-            path = req['layer_path']
-            layer_index = req.get('layer_index')
-            w = req['width']
-            h = req['height']
-            mask = req['is_mask']
-            layer_id = req.get('layer_id', 0)
-
-            pixels = _read_layer_internal(layered_file, path, w, h, mask, layer_id)
-
-            if pixels is not None:
-                results[(layer_index, mask)] = pixels
-
-        return results
     except Exception as e:
         print(f"BPSD Batch Read Error: {e}")
-        return {}
+        return
+
+    for req in requests:
+        try:
+            pixels, digest = _read_layer_internal(
+                layered_file, req['layer_path'], req['width'], req['height'],
+                req['is_mask'], req.get('layer_id', 0), req.get('known_digest'))
+        except Exception as e:
+            print(f"BPSD Read Error ({req['layer_path']}): {e}")
+            continue
+
+        if pixels is not None:
+            yield req, pixels, digest
 
 
 # --- WRITE LOGIC ---

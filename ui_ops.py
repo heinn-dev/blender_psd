@@ -45,6 +45,11 @@ def image_dirty_watcher():
 
         # Latch dirty state to layer item
         if img.is_dirty:
+             # Painted since it was loaded, so the digest no longer describes
+             # it - even if the paint later lands in the .blend some other way.
+             if SRC_DIGEST in img:
+                 del img[SRC_DIGEST]
+
              l_id = img.get("psd_layer_id", 0)
              l_path = img.get("psd_layer_path")
              
@@ -63,7 +68,7 @@ def image_dirty_watcher():
         was_dirty = runtime_state.get_dirty(img.name)
         runtime_state.set_dirty(img.name, current_dirty)
 
-        if was_dirty and not current_dirty:
+        if was_dirty and not current_dirty and not img.get("bpsd_is_temp"):
             if props.auto_save_on_image_save:
                 images_to_save.append(img.name)
 
@@ -78,6 +83,25 @@ def image_dirty_watcher():
         bpy.app.timers.register(trigger_saves, first_interval=0.01)
 
     return 1
+
+# Digest of the PSD data an image was last loaded from (psd_engine). Lets a
+# reload skip layers Photoshop did not touch.
+SRC_DIGEST = "bpsd_src_digest"
+
+def _source_digest_for(img, item=None):
+    """The digest a reload may skip on, or None to force a fresh read.
+
+    Only an image holding no edits of its own may be skipped - otherwise
+    "Reload from disk" would stop reverting unsaved paint.
+    """
+    if img.is_dirty or (item and item.is_bpsd_dirty):
+        return None
+    return img.get(SRC_DIGEST)
+
+def _set_colorspace(img, name):
+    # Assigning even the same value signals the image to drop its buffers.
+    if img.colorspace_settings.name != name:
+        img.colorspace_settings.name = name
 
 def tag_image(image, psd_path, layer_path, layer_index, is_mask=False, layer_id=0):
     image["psd_path"] = psd_path
@@ -350,7 +374,7 @@ class BPSD_OT_load_layer(bpy.types.Operator):
             self.report({'ERROR'}, "No layer selected.")
             return {'CANCELLED'}
 
-        pixels, w, h = psd_engine.read_layer(psd_path, target_layer, props.psd_width, props.psd_height, fetch_mask=is_mask, layer_id=self.layer_id)
+        pixels, w, h, digest = psd_engine.read_layer(psd_path, target_layer, props.psd_width, props.psd_height, fetch_mask=is_mask, layer_id=self.layer_id)
 
         if pixels is None:
             self.report({'ERROR'}, "Failed to read layer.")
@@ -377,9 +401,10 @@ class BPSD_OT_load_layer(bpy.types.Operator):
             img.pixels.foreach_set(pixels)
 
         tag_image(img, psd_path, target_layer, layer_idx, is_mask, self.layer_id)
+        img[SRC_DIGEST] = digest
         img.pack()
 
-        img.colorspace_settings.name = 'Non-Color' if is_mask else 'sRGB'
+        _set_colorspace(img, 'Non-Color' if is_mask else 'sRGB')
 
         focus_image_editor(context, img)
         self.report({'INFO'}, f"Loaded: {img_name}")
@@ -390,7 +415,23 @@ def _set_sync_status(scene, msg):
     try:
         scene.bpsd_props.ps_sync_status = msg
     except (AttributeError, ReferenceError):
-        pass
+        return
+
+    # Usually set from the bridge's timer, and nothing else would redraw the
+    # sidebar until the mouse passed over it.
+    _tag_paint_views(bpy.context)
+
+# Why the direct push gave way to the legacy rewrite, in words for the sidebar.
+FALLBACK_REASONS = {
+    "no_photoshop": "Photoshop isn't running",
+    "not_open": "the PSD isn't open in Photoshop",
+    "timeout": "Photoshop didn't respond in time",
+    "jsx_failed": "Photoshop was busy",
+    "ps_dirty": "Photoshop had unsaved changes",
+    "bad_job": "the sync job couldn't be read",
+    "error": "Photoshop reported an error",
+    "stage_failed": "the sync job couldn't be written",
+}
 
 
 def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=False):
@@ -436,6 +477,12 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
         except Exception as e:
             print(f"Error packing {name}: {e}")
 
+        # The image now holds Blender's pixels, not the data the digest
+        # describes. If Photoshop skipped the layer the PSD still matches the
+        # old digest, and a reload would wrongly keep this copy.
+        if SRC_DIGEST in img:
+            del img[SRC_DIGEST]
+
         l_id = img.get("psd_layer_id", 0)
         if l_id > 0:
             saved_ids.add(l_id)
@@ -456,6 +503,10 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
 
     # Process Dirty Images
     for img in images:
+        # A channel-edit scratch image holds a channel preview, not the layer.
+        if img.get("bpsd_is_temp"):
+            continue
+
         layer_path = img.get("psd_layer_path")
         is_mask = img.get("psd_is_mask", False)
         layer_id = img.get("psd_layer_id", 0)
@@ -594,17 +645,26 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 # Anything Photoshop could not do - not running, document not
                 # open, unsaved changes in PS - still has to reach disk, so fall
                 # back to writing the PSD from Blender.
-                print(f"BPSD Bridge: falling back ({reason})")
+                errors = result.get('errors') if result else None
+                print(f"BPSD Bridge: falling back ({reason}){f' {errors}' if errors else ''}")
                 _, msg = run_legacy(skip_refresh=(reason == "ps_dirty"))
-                _set_sync_status(scene, msg)
+                _set_sync_status(scene, _fallback_status(reason, msg))
 
             ps_bridge.start_poll(job_dir, on_done)
             _set_sync_status(scene, "Syncing to Photoshop...")
             return {'FINISHED'}, "Syncing to Photoshop..."
 
     status, msg = run_legacy()
-    _set_sync_status(scene, msg)
+    # The user turned direct sync off, or it cannot run on this platform -
+    # nothing to explain. A failure to stage the job is worth a mention.
+    _set_sync_status(scene, _fallback_status("stage_failed", msg) if can_push else msg)
     return status, msg
+
+
+def _fallback_status(reason, msg):
+    """The slow path works silently otherwise, which hides that the fast one
+    is not engaging - and why."""
+    return f"Slow save: {FALLBACK_REASONS.get(reason, reason)}. {msg}"
 
 
 class BPSD_OT_save_layer(bpy.types.Operator):
@@ -692,6 +752,10 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
                 continue
 
             if not img.get("bpsd_managed"):
+                continue
+
+            # Channel-edit scratch image: merged back by Save Channels instead.
+            if img.get("bpsd_is_temp"):
                 continue
 
             if not self.force and not img.is_dirty:
@@ -808,12 +872,17 @@ class BPSD_OT_reload_all(bpy.types.Operator):
         props = context.scene.bpsd_props
         active_psd = props.active_psd_path
 
-        images_to_reload = []
         requests = []
 
         for img in bpy.data.images:
             if img.get("psd_path") != active_psd: continue
             if not img.get("bpsd_managed"): continue
+
+            # Channel-edit scratch images carry their layer's id but are not a
+            # copy of it: reloading would wipe the edit, and the remap below
+            # would re-tag the scratch image as the layer's own image - after
+            # which Save wrote the channel preview into the PSD.
+            if img.get("bpsd_is_temp"): continue
 
             l_path = img.get("psd_layer_path")
             l_index = img.get("psd_layer_index")
@@ -848,14 +917,15 @@ class BPSD_OT_reload_all(bpy.types.Operator):
                         except:
                             pass
 
-            images_to_reload.append(img)
             requests.append({
                 'layer_path': l_path,
                 'layer_index': l_index,
                 'width': img.size[0],
                 'height': img.size[1],
                 'is_mask': is_mask,
-                'layer_id': l_id
+                'layer_id': l_id,
+                'image_name': img.name,
+                'known_digest': _source_digest_for(img, found_item),
             })
 
         if not requests:
@@ -863,33 +933,39 @@ class BPSD_OT_reload_all(bpy.types.Operator):
             return {'CANCELLED'}
 
         self.report({'INFO'}, f"Reloading {len(requests)} layers...")
-        results = psd_engine.read_all_layers(active_psd, requests)
 
         if os.path.exists(props.active_psd_path):
             props.last_known_mtime_str = str(os.path.getmtime(props.active_psd_path))
 
         success_count = 0
-        for img in images_to_reload:
-            key = (img.get("psd_layer_index"), img.get("psd_is_mask", False))
+        unchanged_count = 0
+        for req, pixels, digest in psd_engine.read_all_layers(active_psd, requests):
+            img = bpy.data.images.get(req['image_name'])
+            if not img:
+                continue
 
-            if key in results:
-                try:
-                    # foreach_set, not `img.pixels = ...`: the slice assignment
-                    # goes through a Python sequence and is ~90x slower
-                    # (552ms vs 6ms for a 2048^2 layer).
-                    img.pixels.foreach_set(results[key])
-                    img.update()
-                    img.pack()
-                    success_count += 1
-                except Exception as e:
-                    print(f"Failed to update image {img.name}: {e}")
+            if pixels is psd_engine.UNCHANGED:
+                unchanged_count += 1
+                continue
+
+            try:
+                # foreach_set, not `img.pixels = ...`: the slice assignment
+                # goes through a Python sequence and is ~90x slower
+                # (552ms vs 6ms for a 2048^2 layer).
+                img.pixels.foreach_set(pixels)
+                img.update()
+                img[SRC_DIGEST] = digest
+                img.pack()
+                success_count += 1
+            except Exception as e:
+                print(f"Failed to update image {img.name}: {e}")
 
         if props.active_psd_image != 'NONE':
             main_img = bpy.data.images.get(props.active_psd_image)
             if main_img:
                 main_img.reload()
 
-        self.report({'INFO'}, f"Reloaded {success_count} layers.")
+        self.report({'INFO'}, f"Reloaded {success_count} layers ({unchanged_count} unchanged).")
         return {'FINISHED'}
 
 class BPSD_OT_toggle_visibility(bpy.types.Operator):
@@ -938,45 +1014,56 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
 
         requests = []
 
+        def request(i, item, is_mask):
+            # An image already loaded and unedited can be skipped if the PSD
+            # still holds the same data - on a structure-change rebuild that is
+            # most of them, and each one skipped saves an upload and a repack.
+            img = find_loaded_image(active_psd, i, is_mask, item.layer_id)
+            requests.append({
+                'layer_path': item.path,
+                'layer_index': i,
+                'width': props.psd_width,
+                'height': props.psd_height,
+                'is_mask': is_mask,
+                'layer_id': item.layer_id,
+                'image_name': img.name if img else None,
+                'known_digest': _source_digest_for(img, item) if img else None,
+            })
+
         for i, item in enumerate(props.layer_list):
             if item.layer_type == "UNKNOWN":
                 continue
 
             if item.layer_type not in ["GROUP", "ADJUSTMENT"]:
-                requests.append({
-                    'layer_path': item.path,
-                    'layer_index': i,
-                    'width': props.psd_width,
-                    'height': props.psd_height,
-                    'is_mask': False,
-                    'layer_id': item.layer_id
-                })
+                request(i, item, False)
 
             if item.has_mask:
-                 requests.append({
-                    'layer_path': item.path,
-                    'layer_index': i,
-                    'width': props.psd_width,
-                    'height': props.psd_height,
-                    'is_mask': True,
-                    'layer_id': item.layer_id
-                })
+                request(i, item, True)
 
         if not requests:
             self.report({'INFO'}, "No layers to load.")
             return {'CANCELLED'}
 
         self.report({'INFO'}, f"Loading {len(requests)} textures...")
-        results = psd_engine.read_all_layers(active_psd, requests)
 
         count = 0
+        unchanged_count = 0
         psd_name = os.path.basename(active_psd)
 
-        for (idx, is_mask), pixels in results.items():
+        for req, pixels, digest in psd_engine.read_all_layers(active_psd, requests):
+            idx = req['layer_index']
+            is_mask = req['is_mask']
             if idx >= len(props.layer_list): continue
             item = props.layer_list[idx]
 
-            img = find_loaded_image(active_psd, idx, is_mask, item.layer_id)
+            img = bpy.data.images.get(req['image_name']) if req['image_name'] else None
+
+            if pixels is psd_engine.UNCHANGED:
+                # Pixels are current; just keep the tags in step with the list.
+                if img:
+                    tag_image(img, active_psd, item.path, idx, is_mask, item.layer_id)
+                    unchanged_count += 1
+                continue
 
             if not img:
                 display_name = item.name
@@ -992,13 +1079,14 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
                 img.pixels.foreach_set(pixels)
 
             tag_image(img, active_psd, item.path, idx, is_mask, item.layer_id)
+            img[SRC_DIGEST] = digest
             img.pack()
 
-            img.colorspace_settings.name = 'Non-Color' if is_mask else 'sRGB'
+            _set_colorspace(img, 'Non-Color' if is_mask else 'sRGB')
 
             count += 1
 
-        self.report({'INFO'}, f"Loaded {count} images.")
+        self.report({'INFO'}, f"Loaded {count} images ({unchanged_count} unchanged).")
         return {'FINISHED'}
 
 

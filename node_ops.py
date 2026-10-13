@@ -576,6 +576,12 @@ class BPSD_OT_create_psd_nodes(bpy.types.Operator):
     bl_description = "Generate a full node network for the current PSD stack"
     bl_options = {'REGISTER', 'UNDO'}
 
+    # Off for rebuilds Blender triggers itself (incoming syncs, UV overrides).
+    # Those run with whatever object happens to be active, and wiring would
+    # drop a PSD group, UV node and Material Output into that object's
+    # material. Only the Make Nodes button should touch a material.
+    wire_material: bpy.props.BoolProperty(default=True, options={'SKIP_SAVE', 'HIDDEN'}) # type: ignore
+
     def execute(self, context):
         props = context.scene.bpsd_props
 
@@ -589,7 +595,7 @@ class BPSD_OT_create_psd_nodes(bpy.types.Operator):
         ng = bpy.data.node_groups.get(group_name)
 
         obj = context.active_object
-        has_active_material = (obj and obj.active_material)
+        has_active_material = (obj and obj.active_material) and self.wire_material
 
         if not ng and not has_active_material:
             self.report({'ERROR'}, "No active object/material to create the node group in.")
