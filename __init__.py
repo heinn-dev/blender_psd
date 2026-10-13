@@ -23,6 +23,13 @@ from . import panels
 from . import node_ops
 from . import channel_ops
 
+# Dynamic EnumProperty callbacks must keep the strings they return alive:
+# Blender holds raw pointers into them after the call, and once Python frees a
+# freshly built name the dropdown shows garbage or crashes. Literal strings are
+# safe (the code object owns them); names read from datablocks are not.
+_psd_image_items = []
+_uv_map_items = []
+
 class BPSD_LayerItem(bpy.types.PropertyGroup):
     name: bpy.props.StringProperty() # type: ignore
     path: bpy.props.StringProperty() # type: ignore
@@ -191,6 +198,8 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
             pass
 
     def get_uv_map_items(self, context):
+        global _uv_map_items
+
         items = [('', "Default (Group Input)", "Use the UV input from the PSD node group")]
 
         if context and context.active_object and context.active_object.type == 'MESH':
@@ -199,6 +208,7 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
                 for uv_layer in mesh.uv_layers:
                     items.append((uv_layer.name, uv_layer.name, f"Use UV map: {uv_layer.name}"))
 
+        _uv_map_items = items
         return items
 
     uv_override: bpy.props.EnumProperty(
@@ -309,6 +319,8 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
     ) # type: ignore
 
     def get_psd_images(self, context):
+        global _psd_image_items
+
         items = []
 
         for img in bpy.data.images:
@@ -318,6 +330,7 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
         if not items:
             items.append(('NONE', "No Loaded PSDs", "Use Image > Open to load a PSD first"))
 
+        _psd_image_items = items
         return items
 
     active_psd_image: bpy.props.EnumProperty(
@@ -630,6 +643,12 @@ def auto_sync_check():
 def ps_status_check():
     context = bpy.context
     if not context.scene: return 3.0
+
+    # A direct-sync job keeps Photoshop busy until its save finishes, and the
+    # probe below is a blocking COM round trip - running it now would freeze
+    # Blender for the rest of the job. The job reports ps_was_dirty itself.
+    if ps_bridge.job_in_flight():
+        return 2.0
 
     props = context.scene.bpsd_props
     path = props.active_psd_path

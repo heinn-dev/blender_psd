@@ -12,7 +12,7 @@ Option Explicit
 ' args(0) = absolute path to the .psd
 ' stdout  = OPENED | ALREADY_OPEN | NO_PHOTOSHOP | FAILED
 
-Dim app, args, targetPath, doc, found, status
+Dim app, args, targetPath, doc, docPath, found, status
 
 Set args = WScript.Arguments
 If args.Count = 0 Then
@@ -34,7 +34,18 @@ On Error Resume Next
         status = "FAILED"
 
         For Each doc In app.Documents
-            If LCase(Replace(doc.FullName, "/", "\")) = LCase(targetPath) Then
+            ' doc.FullName throws for a never-saved document (Untitled-1), and
+            ' under On Error Resume Next an error inside an If condition falls
+            ' *into* the Then branch. Inline, that made an untitled document
+            ' "match": it got activated, ALREADY_OPEN was reported, and the PSD
+            ' was never opened - so Direct Layer Sync then failed with not_open.
+            Err.Clear
+            docPath = ""
+            docPath = doc.FullName
+
+            If Err.Number <> 0 Then
+                Err.Clear
+            ElseIf LCase(Replace(docPath, "/", "\")) = LCase(targetPath) Then
                 found = True
                 Exit For
             End If

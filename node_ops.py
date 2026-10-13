@@ -547,6 +547,29 @@ def build_hierarchy_recursive(nodes, links, props, parent_index, bottom_color_so
     return current_col, current_alp, cursor_x
 
 
+GROUP_SOCKETS = (
+    ("UV", 'INPUT', 'NodeSocketVector'),
+    ("Out Color", 'OUTPUT', 'NodeSocketColor'),
+    ("Out Alpha", 'OUTPUT', 'NodeSocketFloat'),
+    ("Out Shader", 'OUTPUT', 'NodeSocketShader'),
+)
+
+def _ensure_interface(ng):
+    """Add any missing group sockets, leaving existing ones (and their links) alone."""
+    existing = {
+        (item.name, item.in_out): item
+        for item in ng.interface.items_tree
+        if item.item_type == 'SOCKET'
+    }
+
+    for name, in_out, socket_type in GROUP_SOCKETS:
+        item = existing.get((name, in_out))
+        if item is None:
+            ng.interface.new_socket(name=name, in_out=in_out, socket_type=socket_type)
+        elif item.socket_type != socket_type:
+            item.socket_type = socket_type
+
+
 class BPSD_OT_create_psd_nodes(bpy.types.Operator):
     bl_idname = "bpsd.create_psd_nodes"
     bl_label = "Create PSD Node Network"
@@ -573,14 +596,14 @@ class BPSD_OT_create_psd_nodes(bpy.types.Operator):
             return {'CANCELLED'}
 
         if ng:
-             ng.nodes.clear()
-             ng.interface.clear()
+            # Only the nodes: clearing the interface as well deletes the group's
+            # sockets, and with them every link from the group node in the
+            # material (Out Color -> Base Color etc.). Recreating same-named
+            # sockets does not bring those links back.
+            ng.nodes.clear()
         else:
-             ng = bpy.data.node_groups.new(name=group_name, type='ShaderNodeTree')
-        ng.interface.new_socket(name="UV", in_out='INPUT', socket_type='NodeSocketVector')
-        ng.interface.new_socket(name="Out Color", in_out='OUTPUT', socket_type='NodeSocketColor')
-        ng.interface.new_socket(name="Out Alpha", in_out='OUTPUT', socket_type='NodeSocketFloat')
-        ng.interface.new_socket(name="Out Shader", in_out='OUTPUT', socket_type='NodeSocketShader')
+            ng = bpy.data.node_groups.new(name=group_name, type='ShaderNodeTree')
+        _ensure_interface(ng)
 
         ng["bpsd_structure_signature"] = props.structure_signature
 

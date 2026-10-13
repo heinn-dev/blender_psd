@@ -1,11 +1,12 @@
 Option Explicit
-Dim app, targetPath, doc, isUnsaved
+Dim app, targetPath, doc, docPath, docSaved, isUnsaved
 Dim args, fso, scriptDir, alertJsxPath, alertTrigger
 
 Set args = WScript.Arguments
 If args.Count = 0 Then WScript.Quit
 
-targetPath = args(0)
+' doc.FullName always uses backslashes; paths from Blender may not.
+targetPath = Replace(args(0), "/", "\")
 isUnsaved = "FALSE" ' assume clean/closed
 
 alertTrigger = False
@@ -19,8 +20,24 @@ On Error Resume Next
 
         ' First check if the target document is open and unsaved
         For Each doc In app.Documents
-            If LCase(doc.FullName) = LCase(targetPath) Then
-                If Not doc.Saved Then
+            ' doc.FullName throws for a document that has never been saved
+            ' (Untitled-1). Under On Error Resume Next, an error inside an If
+            ' condition falls *into* the Then branch, so reading it inline
+            ' made every untitled document match whatever path was asked
+            ' about. Read it on its own line and check Err first.
+            Err.Clear
+            docPath = ""
+            docPath = doc.FullName
+
+            If Err.Number <> 0 Then
+                Err.Clear
+            ElseIf LCase(Replace(docPath, "/", "\")) = LCase(targetPath) Then
+                docSaved = True
+                docSaved = doc.Saved
+
+                If Err.Number <> 0 Then
+                    Err.Clear
+                ElseIf Not docSaved Then
                     isUnsaved = "TRUE"
 
                     ' Only trigger alert if this specific file is unsaved

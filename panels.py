@@ -130,8 +130,8 @@ def draw_layer_panel(layout, props, item):
         sub_row.separator()
         sub_row.alignment = 'RIGHT'
         op = sub_row.operator("bpsd.load_layer", text="", icon='FILE_REFRESH')
-        op.layer_path = props.layer_list[props.active_layer_index].path
-        op.layer_id = props.active_layer_index
+        op.layer_path = item.path
+        op.layer_id = item.layer_id
     
     row = col.row()
     # row.alignment = 'LEFT'
