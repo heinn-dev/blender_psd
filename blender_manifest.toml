@@ -12,8 +12,8 @@ type = "add-on"
 
 platforms = ["windows-x64"]
 wheels = [
-    "wheels/photoshopapi-0.9.1-cp311-cp311-win_amd64.whl",
-    "wheels/photoshopapi-0.9.1-cp313-cp313-win_amd64.whl",
+    "wheels/photoshopapi-0.9.2-cp311-cp311-win_amd64.whl",
+    "wheels/photoshopapi-0.9.2-cp313-cp313-win_amd64.whl",
 ]
 
 

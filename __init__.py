@@ -29,8 +29,61 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     layer_type: bpy.props.StringProperty() # type: ignore
     # For ADJUSTMENT layers: photoshopapi's adjustment type, e.g. "gradient_map", "curves", "unknown"
     adjustment_type: bpy.props.StringProperty() # type: ignore
-    # For gradient map layers: the decoded gradient (see psd_engine.read_gradient_map) as JSON, empty otherwise
-    gradient_json: bpy.props.StringProperty() # type: ignore
+    def update_gradient(self, context):
+        if not context or not context.scene: return
+        if context.scene.bpsd_props.is_applying_update: return
+        # Saved with the other property changes (Save / Save All), see ui_ops.perform_save_images
+        self.is_gradient_dirty = True
+        self.is_property_dirty = True
+
+    # For gradient map layers: the decoded gradient (see psd_engine.read_gradient_map) as JSON, empty otherwise.
+    # Edits go through set_gradient() (or assigning the JSON) and are written to the PSD on the next save.
+    gradient_json: bpy.props.StringProperty(update=update_gradient) # type: ignore
+    is_gradient_dirty: bpy.props.BoolProperty(default=False) # type: ignore
+
+    def get_gradient(self):
+        """The gradient as a dict (psd_engine.read_gradient_map format), None if this isn't a gradient map layer."""
+        return json.loads(self.gradient_json) if self.gradient_json else None
+
+    def set_gradient(self, gradient):
+        """Replace the gradient, marking it for the next save."""
+        self.gradient_json = json.dumps(gradient)
+
+    def _update_gradient_key(self, key, value):
+        gradient = self.get_gradient()
+        if gradient is None or gradient.get(key) == value:
+            return
+        gradient[key] = value
+        self.set_gradient(gradient)
+
+    def _gradient_method_index(self):
+        method = (self.get_gradient() or {}).get("method", "classic")
+        return psd_engine.GRADIENT_METHODS.index(method) if method in psd_engine.GRADIENT_METHODS else 0
+
+    # Settings exposed in the panel, stored in gradient_json rather than separately
+    gradient_method: bpy.props.EnumProperty(
+        name="Method",
+        description="How Photoshop interpolates between the gradient's color stops",
+        items=[
+            ('classic', "Classic", "Photoshop's original interpolation, with midpoints and smoothness"),
+            ('perceptual', "Perceptual", "Interpolate in a perceptual color space"),
+            ('linear', "Linear", "Interpolate in linear light"),
+            ('smooth', "Smooth", "Smooth interpolation between the stops"),
+        ],
+        get=lambda self: self._gradient_method_index(),
+        set=lambda self, value: self._update_gradient_key("method", psd_engine.GRADIENT_METHODS[value]),
+    ) # type: ignore
+    gradient_reversed: bpy.props.BoolProperty(
+        name="Reverse", description="Reverse the gradient",
+        get=lambda self: bool((self.get_gradient() or {}).get("reversed", False)),
+        set=lambda self, value: self._update_gradient_key("reversed", bool(value)),
+    ) # type: ignore
+    gradient_dithered: bpy.props.BoolProperty(
+        name="Dither", description="Add noise to reduce banding",
+        get=lambda self: bool((self.get_gradient() or {}).get("dithered", False)),
+        set=lambda self, value: self._update_gradient_key("dithered", bool(value)),
+    ) # type: ignore
+
     indent: bpy.props.IntProperty(default=0) # type: ignore
     layer_id: bpy.props.IntProperty(default=0) # type: ignore
     has_mask: bpy.props.BoolProperty(default=False) # type: ignore
@@ -611,6 +664,7 @@ classes = (
     ui_ops.BPSD_OT_load_layer,
     ui_ops.BPSD_OT_save_layer,
     ui_ops.BPSD_OT_save_all_layers,
+    ui_ops.BPSD_OT_add_gradient_map,
     ui_ops.BPSD_OT_clean_orphans,
     ui_ops.BPSD_OT_reload_all,
     ui_ops.BPSD_OT_toggle_visibility,

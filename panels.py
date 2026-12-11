@@ -144,6 +144,19 @@ def draw_layer_panel(layout, props, item):
         row = box_adj.row()
         row.prop(item, "adj_vis_color", text="")
         row.prop(item, "adj_vis_alpha", text="Alpha", slider=True)
+
+        gradient = item.get_gradient() if item.adjustment_type == "gradient_map" else None
+        if gradient is not None:
+            box_grad = col.box()
+            n_stops = len(gradient.get("color_stops", []))
+            box_grad.label(text=f"Gradient Map ({n_stops} stops)", icon='COLOR')
+            if gradient.get("is_noise"):
+                box_grad.label(text="Noise gradient, edit it in Photoshop", icon='INFO')
+            else:
+                box_grad.prop(item, "gradient_method", text="Method")
+                row = box_grad.row(align=True)
+                row.prop(item, "gradient_reversed", toggle=True)
+                row.prop(item, "gradient_dithered", toggle=True)
     
     # Channel Editing UI
     if item.layer_type in {'LAYER'}:
@@ -280,6 +293,8 @@ class BPSD_PT_main_panel(bpy.types.Panel):
 
         icon_interp = 'ALIASED' if props.use_closest_interpolation else 'ANTIALIASED'
         row.prop(props, "use_closest_interpolation", text="", icon=icon_interp, toggle=True)
+
+        layout.operator("bpsd.add_gradient_map", icon='ADD')
 
         row = layout.row(align=True)
         

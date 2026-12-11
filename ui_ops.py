@@ -1,6 +1,7 @@
 import sys
 import bpy
 import os
+import json
 import numpy as np
 import photoshopapi as psapi
 from . import psd_engine
@@ -322,6 +323,16 @@ def perform_save_images(context, psd_path, images, property_items=None):
 
     updates = []
     valid_images = []
+    gradient_items = []
+
+    def pending_gradient(item):
+        # Only gradients changed in Blender are rewritten, untouched gradient map layers keep Photoshop's bytes
+        if item is None or not item.is_gradient_dirty:
+            return None
+        gradient = item.get_gradient()
+        if gradient is not None:
+            gradient_items.append(item)
+        return gradient
 
     # Process Dirty Images
     for img in images:
@@ -358,7 +369,8 @@ def perform_save_images(context, psd_path, images, property_items=None):
             'is_mask': is_mask,
             'layer_id': layer_id,
             'blend_mode': b_mode,
-            'opacity': opac
+            'opacity': opac,
+            'gradient': pending_gradient(item),
         })
         valid_images.append(img)
     
@@ -380,7 +392,8 @@ def perform_save_images(context, psd_path, images, property_items=None):
                 'is_mask': False,
                 'layer_id': item.layer_id,
                 'blend_mode': item.blend_mode,
-                'opacity': item.opacity
+                'opacity': item.opacity,
+                'gradient': pending_gradient(item),
             })
             valid_prop_items.append(item)
 
@@ -407,6 +420,9 @@ def perform_save_images(context, psd_path, images, property_items=None):
         
         for item in valid_prop_items:
             item.is_property_dirty = False
+
+        for item in gradient_items:
+            item.is_gradient_dirty = False
         
         # Also clear property dirty flag for items that were saved via image
         for img in valid_images:
@@ -571,6 +587,73 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
         else:
             self.report({'INFO'}, msg)
             return {'FINISHED'}
+
+def has_unsaved_changes(props):
+    if any(item.is_property_dirty or item.is_bpsd_dirty for item in props.layer_list):
+        return True
+    return any(img.is_dirty for img in bpy.data.images
+               if img.get("bpsd_managed") and img.get("psd_path") == props.active_psd_path)
+
+
+class BPSD_OT_add_gradient_map(bpy.types.Operator):
+    bl_idname = "bpsd.add_gradient_map"
+    bl_label = "Add Gradient Map"
+    bl_description = "Add a gradient map layer to the PSD above the active layer (at the top if none is active)"
+    bl_options = {'REGISTER'}
+
+    layer_name: bpy.props.StringProperty(name="Name", default="Gradient Map") # type: ignore
+    # Optional gradient in psd_engine.read_gradient_map's format, a black to white gradient if empty
+    gradient_json: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'}) # type: ignore
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.bpsd_props
+        return bool(props.active_psd_path) and os.path.exists(props.active_psd_path)
+
+    def execute(self, context):
+        props = context.scene.bpsd_props
+        psd_path = props.active_psd_path
+
+        try:
+            gradient = json.loads(self.gradient_json) if self.gradient_json else None
+        except json.JSONDecodeError as e:
+            self.report({'ERROR'}, f"Invalid gradient JSON: {e}")
+            return {'CANCELLED'}
+
+        # Adding the layer rewrites the file and reloads the loaded layers from it, save pending edits first so
+        # they aren't replaced by what's on disk
+        if has_unsaved_changes(props):
+            bpy.ops.bpsd.save_all_layers('EXEC_DEFAULT')
+            if has_unsaved_changes(props):
+                self.report({'ERROR'}, "Could not save pending changes, gradient map not added.")
+                return {'CANCELLED'}
+
+        above_id, above_path = 0, ""
+        if 0 <= props.active_layer_index < len(props.layer_list):
+            active = props.layer_list[props.active_layer_index]
+            above_id, above_path = active.layer_id, active.path
+
+        try:
+            new_id = psd_engine.add_gradient_map(psd_path, gradient, self.layer_name, above_id, above_path)
+        except Exception as e:
+            self.report({'ERROR'}, f"Could not add the gradient map: {e}")
+            return {'CANCELLED'}
+
+        if props.auto_refresh_ps and not is_photoshop_file_unsaved(psd_path):
+            run_photoshop_refresh(psd_path)
+
+        # Rebuild the layer list from the file and select the new layer
+        bpy.ops.bpsd.connect_psd('EXEC_DEFAULT')
+        for i, item in enumerate(props.layer_list):
+            if item.layer_id == new_id:
+                props.active_layer_index = i
+                props.active_layer_path = item.path
+                props.active_is_mask = False
+                break
+
+        self.report({'INFO'}, f"Added '{self.layer_name}'.")
+        return {'FINISHED'}
+
 
 class BPSD_OT_clean_orphans(bpy.types.Operator):
     bl_idname = "bpsd.clean_orphans"

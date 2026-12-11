@@ -41,6 +41,114 @@ def read_gradient_map(layer):
     }
 
 
+GRADIENT_METHODS = ("classic", "perceptual", "linear", "smooth")
+
+DEFAULT_GRADIENT = {
+    "name": "",
+    "method": "classic",
+    "reversed": False,
+    "dithered": False,
+    "smoothness": 1.0,
+    "is_noise": False,
+    "color_stops": [
+        {"location": 0.0, "midpoint": 0.5, "color_space": 0, "color": [0.0, 0.0, 0.0]},
+        {"location": 1.0, "midpoint": 0.5, "color_space": 0, "color": [1.0, 1.0, 1.0]},
+    ],
+    "transparency_stops": [
+        {"location": 0.0, "midpoint": 0.5, "opacity": 1.0},
+        {"location": 1.0, "midpoint": 0.5, "opacity": 1.0},
+    ],
+}
+
+
+def _color_stop_from_dict(stop):
+    location = float(stop["location"])
+    midpoint = float(stop.get("midpoint", 0.5))
+    color_space = int(stop.get("color_space", 0))
+    if "color" in stop and color_space == 0:
+        color = tuple(int(round(min(max(float(c), 0.0), 1.0) * 65535)) for c in stop["color"][:3])
+    elif "components" in stop:
+        color = tuple(int(c) for c in stop["components"])
+    else:
+        raise ValueError(f"Gradient color stop at {location} has neither an RGB 'color' nor raw 'components'")
+    return psapi.GradientColorStop(location, color, midpoint, color_space)
+
+
+def write_gradient_map(layer, gradient):
+    """Apply gradient settings (in the format returned by read_gradient_map) to a GradientMapLayer.
+
+    Keys other than the stops are optional and leave the current value alone when missing. Raises ValueError for
+    data Photoshop can't take (noise gradients, fewer than 2 color stops, unknown methods).
+    """
+    if gradient.get("is_noise"):
+        raise ValueError("Noise gradients can't be written, only stop based ones")
+    method = gradient.get("method")
+    if method is not None and method not in GRADIENT_METHODS:
+        raise ValueError(f"Unknown gradient method '{method}', expected one of {GRADIENT_METHODS}")
+
+    color_stops = [_color_stop_from_dict(s) for s in gradient["color_stops"]]
+    transparency_stops = [
+        psapi.GradientTransparencyStop(float(s["location"]), float(s.get("opacity", 1.0)), float(s.get("midpoint", 0.5)))
+        for s in gradient.get("transparency_stops", [])
+    ]
+
+    # Everything that can fail is checked above or here, before the first assignment, so a failure leaves the layer as is
+    if len(color_stops) < 2:
+        raise ValueError(f"A gradient needs at least 2 color stops, got {len(color_stops)}")
+    layer.color_stops = color_stops
+    layer.transparency_stops = transparency_stops
+    if method is not None:
+        layer.method = getattr(psapi.enum.GradientMethod, method)
+    if "name" in gradient:
+        layer.gradient_name = str(gradient["name"])
+    if "reversed" in gradient:
+        layer.reversed = bool(gradient["reversed"])
+    if "dithered" in gradient:
+        layer.dithered = bool(gradient["dithered"])
+    if "smoothness" in gradient:
+        layer.smoothness = float(gradient["smoothness"])
+
+
+def _bit_suffix(layered_file):
+    # "LayeredFile_16bit" -> "16bit"
+    return type(layered_file).__name__.rsplit("_", 1)[-1]
+
+
+def _iter_layers(layers):
+    for layer in layers:
+        yield layer
+        if hasattr(layer, "layers"):
+            yield from _iter_layers(layer.layers)
+
+
+def add_gradient_map(psd_path, gradient=None, layer_name="Gradient Map", above_layer_id=0, above_layer_path=""):
+    """Create a gradient map layer in the PSD and write the file.
+
+    The layer goes directly above the given layer (found by id first, then by index path, in the same group), or at
+    the top of the file when none is given. Returns the new layer's id, which is unique in the file.
+    """
+    layered_file = psapi.LayeredFile.read(psd_path)
+    gradient = gradient or DEFAULT_GRADIENT
+
+    layer_class = getattr(psapi, f"GradientMapLayer_{_bit_suffix(layered_file)}")
+    # Start from a valid default and apply the settings through the same path as edits
+    layer = layer_class([psapi.GradientColorStop(0.0, (0, 0, 0)), psapi.GradientColorStop(1.0, (65535, 65535, 65535))],
+                        layer_name=layer_name)
+    write_gradient_map(layer, gradient)
+
+    layer_id = max((l.layer_id for l in _iter_layers(layered_file.layers)), default=0) + 1
+    layer.layer_id = layer_id
+
+    reference = get_layer(layered_file, above_layer_id, above_layer_path) if (above_layer_id or above_layer_path) else None
+    if reference is not None:
+        layered_file.insert_layer_above(layer, reference)
+    else:
+        layered_file.insert_layer(layer, 0)
+
+    layered_file.write(psd_path)
+    return layer_id
+
+
 def read_file(path):
     try:
         layered_file = psapi.LayeredFile.read(path)
@@ -371,11 +479,20 @@ def _write_color_channels(layer, pixels, canvas_w, canvas_h):
         print(f"BPSD Write Union Error: {e}")
         return False
 
-def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None):
+def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None):
     layer = get_layer(layered_file, layer_id, layer_path)
     if not layer:
         print(f"Can't save {layer_path} (ID: {layer_id}) ?")
         return False
+
+    if gradient is not None:
+        # Raised rather than returned so the whole batch is abandoned and the change stays marked unsaved
+        if not isinstance(layer, (psapi.GradientMapLayer_8bit, psapi.GradientMapLayer_16bit, psapi.GradientMapLayer_32bit)):
+            raise ValueError(f"Can't write a gradient to '{layer.name}', it is not a gradient map layer")
+        try:
+            write_gradient_map(layer, gradient)
+        except Exception as e:
+            raise ValueError(f"Could not write the gradient of '{layer.name}': {e}") from e
 
     if blend_mode:
         # euuoghghghh
@@ -435,7 +552,8 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
             if write_to_layered_file(layered_file, data['layer_path'], pix,
                                    w, h, data['is_mask'], data.get('layer_id', 0),
                                    blend_mode=data.get('blend_mode'),
-                                   opacity=data.get('opacity')):
+                                   opacity=data.get('opacity'),
+                                   gradient=data.get('gradient')):
                 count += 1
 
         if count > 0:
