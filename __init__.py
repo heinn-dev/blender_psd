@@ -11,6 +11,7 @@ bl_info = {
 
 
 import os
+import json
 import bpy
 from bpy.app.handlers import persistent # type: ignore
 
@@ -26,6 +27,10 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     name: bpy.props.StringProperty() # type: ignore
     path: bpy.props.StringProperty() # type: ignore
     layer_type: bpy.props.StringProperty() # type: ignore
+    # For ADJUSTMENT layers: photoshopapi's adjustment type, e.g. "gradient_map", "curves", "unknown"
+    adjustment_type: bpy.props.StringProperty() # type: ignore
+    # For gradient map layers: the decoded gradient (see psd_engine.read_gradient_map) as JSON, empty otherwise
+    gradient_json: bpy.props.StringProperty() # type: ignore
     indent: bpy.props.IntProperty(default=0) # type: ignore
     layer_id: bpy.props.IntProperty(default=0) # type: ignore
     has_mask: bpy.props.BoolProperty(default=False) # type: ignore
@@ -419,6 +424,9 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
             item.name = node['name']
             item.path = node['path']
             item.layer_type = node['layer_type']
+            item.adjustment_type = node.get('adjustment_type', "")
+            gradient = node.get('gradient')
+            item.gradient_json = json.dumps(gradient) if gradient else ""
             item.layer_id = node.get('layer_id', 0)
             item.has_mask = node.get('has_mask', False)
             item.indent = indent

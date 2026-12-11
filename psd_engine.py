@@ -1,6 +1,46 @@
 import numpy as np
 import photoshopapi as psapi
 
+
+def _enum_name(value):
+    # "GradientMethod.perceptual" -> "perceptual"
+    return str(value).split(".")[-1].strip()
+
+
+def read_gradient_map(layer):
+    """Decode the settings of a GradientMapLayer into plain python data (json serializable).
+
+    Color stops in RGB get a "color" of floats from 0 to 1 (sRGB, as stored by Photoshop). Stops in any other
+    color space keep their raw 16-bit components in "components" along with the photoshop "color_space" id.
+    """
+    color_stops = []
+    for stop in layer.color_stops:
+        entry = {
+            "location": stop.location,
+            "midpoint": stop.midpoint,
+            "color_space": stop.color_space,
+        }
+        if stop.color_space == 0:
+            entry["color"] = [c / 65535.0 for c in stop.color[:3]]
+        else:
+            entry["components"] = list(stop.color)
+        color_stops.append(entry)
+
+    return {
+        "name": layer.gradient_name,
+        "method": _enum_name(layer.method),
+        "reversed": layer.reversed,
+        "dithered": layer.dithered,
+        "smoothness": layer.smoothness,
+        "is_noise": layer.is_noise,
+        "color_stops": color_stops,
+        "transparency_stops": [
+            {"location": s.location, "midpoint": s.midpoint, "opacity": s.opacity}
+            for s in layer.transparency_stops
+        ],
+    }
+
+
 def read_file(path):
     try:
         layered_file = psapi.LayeredFile.read(path)
@@ -10,6 +50,8 @@ def read_file(path):
             index_path = f"{current_index_path}/{child_index}" if current_index_path else str(child_index)
 
             is_group = False
+            adjustment_type = ""
+            gradient = None
 
             match layer:
                 case psapi.GroupLayer_8bit():
@@ -17,6 +59,12 @@ def read_file(path):
                     is_group = True
                 case psapi.AdjustmentLayer_8bit():
                     layer_type = "ADJUSTMENT"
+                    adjustment_type = _enum_name(layer.adjustment_type)
+                    if isinstance(layer, psapi.GradientMapLayer_8bit):
+                        try:
+                            gradient = read_gradient_map(layer)
+                        except Exception as e:
+                            print(f"BPSD Engine: could not read gradient map '{layer_name}': {e}")
                 case psapi.SmartObjectLayer_8bit():
                     layer_type = "SMART"
                 case psapi.Layer_8bit():
@@ -43,6 +91,8 @@ def read_file(path):
                 "layer_id" : layer.layer_id,
                 "blend_mode": str(layer.blend_mode).replace("BlendMode.", "").strip(),
                 "opacity": layer.opacity,
+                "adjustment_type": adjustment_type,
+                "gradient": gradient,
                 "children": []
             }
 
