@@ -21,6 +21,7 @@ def _layer_classes(base):
 _HUE_SAT_LAYERS = _layer_classes("HueSaturationLayer")
 _CURVES_LAYERS = _layer_classes("CurvesLayer")
 _GRADIENT_MAP_LAYERS = _layer_classes("GradientMapLayer")
+_POSTERIZE_LAYERS = _layer_classes("PosterizeLayer")
 
 
 def _hue_sat_settings(layer):
@@ -123,20 +124,23 @@ def _iter_layers(layers):
             yield from _iter_layers(layer.layers)
 
 
-def add_gradient_map(psd_path, settings=None, layer_name="Gradient Map", above_layer_id=0, above_layer_path=""):
-    """Create a gradient map layer and write the PSD. Returns the new layer's id, unique in the file.
+def write_posterize(layer, settings):
+    """Apply {"levels": n} to a PosterizeLayer. Raises ValueError for levels outside 2..255."""
+    levels = int(settings.get("levels", 0))
+    if not 2 <= levels <= 255:
+        raise ValueError(f"Posterize levels must be between 2 and 255, got {levels}")
+    layer.levels = levels
+
+
+def _new_adjustment(psd_path, make_layer, above_layer_id, above_layer_path):
+    """Create a layer with make_layer(bits) and write the PSD. Returns the new layer's id, unique in the file.
 
     The layer goes directly above the given layer (by id, else index path), in its group, or at the top of the
     file when none is given.
     """
     layered_file = psapi.LayeredFile.read(psd_path)
     bits = type(layered_file).__name__.rpartition("_")[2]          # "LayeredFile_8bit" -> "8bit"
-    layer_class = getattr(psapi, f"GradientMapLayer_{bits}")
-
-    # Construct with a valid default, then apply the settings the same way edits are
-    default_stops = [psapi.GradientColorStop(0.0, (0, 0, 0)), psapi.GradientColorStop(1.0, (65535, 65535, 65535))]
-    layer = layer_class(default_stops, layer_name=layer_name)
-    write_gradient_map(layer, settings or DEFAULT_GRADIENT_MAP)
+    layer = make_layer(bits)
 
     layer.layer_id = max((l.layer_id for l in _iter_layers(layered_file.layers)), default=0) + 1
 
@@ -151,6 +155,28 @@ def add_gradient_map(psd_path, settings=None, layer_name="Gradient Map", above_l
     return new_id
 
 
+def add_gradient_map(psd_path, settings=None, layer_name="Gradient Map", above_layer_id=0, above_layer_path=""):
+    """Add a gradient map layer (black to white unless settings are given), see _new_adjustment."""
+    def make(bits):
+        # Construct with a valid default, then apply the settings the same way edits are
+        default_stops = [psapi.GradientColorStop(0.0, (0, 0, 0)), psapi.GradientColorStop(1.0, (65535, 65535, 65535))]
+        layer = getattr(psapi, f"GradientMapLayer_{bits}")(default_stops, layer_name=layer_name)
+        write_gradient_map(layer, settings or DEFAULT_GRADIENT_MAP)
+        return layer
+    return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
+
+
+def add_posterize(psd_path, levels=4, layer_name="Posterize", above_layer_id=0, above_layer_path=""):
+    """Add a posterize layer, see _new_adjustment."""
+    def make(bits):
+        layer_class = getattr(psapi, f"PosterizeLayer_{bits}")
+        try:
+            return layer_class(levels=int(levels), layer_name=layer_name)
+        except TypeError as e:          # photoshopapi before 0.9.4 can only read posterize layers
+            raise RuntimeError("this photoshopapi version can't create posterize layers") from e
+    return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
+
+
 def _adjustment_info(layer):
     """(adjustment type name, decoded settings or None) of an adjustment layer."""
     kind = str(getattr(layer, 'adjustment_type', '')).rpartition('.')[2]
@@ -160,6 +186,8 @@ def _adjustment_info(layer):
         return kind, _curves_settings(layer)
     if isinstance(layer, _GRADIENT_MAP_LAYERS):
         return kind, _gradient_map_settings(layer)
+    if isinstance(layer, _POSTERIZE_LAYERS):
+        return kind, {"levels": int(layer.levels)}
     return kind, None
 
 
@@ -587,7 +615,7 @@ def _write_color_channels(layer, pixels, canvas_w, canvas_h):
         print(f"BPSD Write Union Error: {e}")
         return False
 
-def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None):
+def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None, posterize=None):
     layer = get_layer(layered_file, layer_id, layer_path)
     if not layer:
         print(f"Can't save {layer_path} (ID: {layer_id}) ?")
@@ -603,6 +631,14 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
             raise ValueError(f"Could not write the gradient of '{layer.name}': {e}") from e
         if gradient_curve:
             write_gradient_curve(layer, gradient_curve)
+
+    if posterize is not None:
+        if not isinstance(layer, _POSTERIZE_LAYERS):
+            raise ValueError(f"Can't write posterize levels to '{layer.name}', it is not a posterize layer")
+        try:
+            write_posterize(layer, posterize)
+        except Exception as e:
+            raise ValueError(f"Could not write the posterize levels of '{layer.name}': {e}") from e
 
     if blend_mode:
         # euuoghghghh
@@ -694,7 +730,8 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
                                    blend_mode=data.get('blend_mode'),
                                    opacity=data.get('opacity'),
                                    gradient=data.get('gradient'),
-                                   gradient_curve=data.get('gradient_curve')):
+                                   gradient_curve=data.get('gradient_curve'),
+                                   posterize=data.get('posterize')):
                 count += 1
 
         if count > 0:

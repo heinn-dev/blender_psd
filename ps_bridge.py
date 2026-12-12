@@ -156,6 +156,10 @@ def _layer_spec(update):
         if update.get("gradient_curve"):
             spec["gradient_curve"] = update["gradient_curve"]
 
+    # Posterize settings ({"levels": n}), set through Photoshop's actions
+    if update.get("posterize"):
+        spec["posterize"] = update["posterize"]
+
     return spec, needs_image
 
 

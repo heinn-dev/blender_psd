@@ -473,6 +473,21 @@ function bpsdSetGradientMap(g, name) {
     executeAction(sid("set"), desc, DialogModes.NO);
 }
 
+/*
+ * Set the posterize levels of a posterize layer. p is { levels: 2..255 }.
+ */
+function bpsdApplyPosterize(layer, p) {
+    bpsdSelectLayer(layer);
+    var ref = new ActionReference();
+    ref.putEnumerated(sid("adjustmentLayer"), sid("ordinal"), sid("targetEnum"));
+    var post = new ActionDescriptor();
+    post.putInteger(sid("levels"), Math.max(2, Math.min(255, Math.round(Number(p.levels)))));
+    var desc = new ActionDescriptor();
+    desc.putReference(sid("null"), ref);
+    desc.putObject(sid("to"), sid("posterize"), post);
+    executeAction(sid("set"), desc, DialogModes.NO);
+}
+
 function bpsdApplyGradient(layer, g) {
     bpsdSelectLayer(layer);
     var before = bpsdGradientMapInfo();
@@ -563,6 +578,15 @@ function bpsdPlanLayer(spec) {
     var fill = false;
     var clear = false;
     var gradient = false;
+    var posterize = false;
+
+    if (spec.posterize) {
+        if (layer.kind !== LayerKind.POSTERIZE) {
+            bpsdErrors.push(layer.name + ": not a posterize layer");
+            return null;
+        }
+        posterize = true;
+    }
 
     if (spec.gradient) {
         // An error, not a skip: the legacy path refuses the same layer, so the edit stays unsaved
@@ -598,11 +622,11 @@ function bpsdPlanLayer(spec) {
         }
     }
 
-    if (!fill && !clear && !gradient && props.blend === null && props.opacity === null) return null;
+    if (!fill && !clear && !gradient && !posterize && props.blend === null && props.opacity === null) return null;
 
     return {
         spec: spec, layer: layer, how: resolved.how,
-        props: props, fill: fill, clear: clear, gradient: gradient
+        props: props, fill: fill, clear: clear, gradient: gradient, posterize: posterize
     };
 }
 
@@ -618,6 +642,11 @@ function bpsdApplyOne(item) {
     if (item.props.blend !== null) layer.blendMode = item.props.blend;
     if (item.props.opacity !== null) layer.opacity = item.props.opacity;
     t = bpsdMark("props", t);
+
+    if (item.posterize) {
+        bpsdApplyPosterize(layer, spec.posterize);
+        t = bpsdMark("posterize", t);
+    }
 
     if (item.gradient) {
         bpsdApplyGradient(layer, spec.gradient);

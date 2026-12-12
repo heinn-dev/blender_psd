@@ -31,7 +31,7 @@ from . import ui_ops
 #   - A Pass Through group that has clipped layers on it is treated as an
 #     isolated Normal group. That is exact when its children are Normal; with
 #     other modes inside Photoshop does something in between.
-#   - Hue/Saturation, Curves and Gradient Map layers recolour what is below
+#   - Hue/Saturation, Curves, Gradient Map and Posterize layers recolour what is below
 #     them and are then blended back over it by their blend mode, opacity and
 #     mask. They never add coverage: over transparent pixels they do nothing.
 #     Other adjustment kinds show the sidebar's stand-in colour instead.
@@ -41,7 +41,7 @@ from . import ui_ops
 
 # Bump when the generated graph changes shape: trees built by an older version
 # are rebuilt instead of patched by the update operator.
-GRAPH_VERSION = 4
+GRAPH_VERSION = 5
 
 # Bump when a shared group's contents change; stale groups are rebuilt in place.
 SHARED_GROUP_VERSION = 1
@@ -151,7 +151,7 @@ def is_isolated(item, has_clips):
 
 
 # Adjustment kinds the preview computes (photoshopapi's adjustment_type names)
-LIVE_ADJUSTMENTS = {'hue_saturation', 'curves', 'gradient_map'}
+LIVE_ADJUSTMENTS = {'hue_saturation', 'curves', 'gradient_map', 'posterize'}
 
 
 def adjustment_settings(item):
@@ -599,6 +599,30 @@ def hue_saturation_group():
     )
 
 
+def _posterize_body(g, c, levels):
+    # Photoshop, measured exactly on 8-bit values: k = floor(x n / 256), out = floor(k 255 / (n - 1))
+    n = g.math('MINIMUM', g.math('MAXIMUM', g.math('ROUND', levels), 2.0), 255.0)
+    x = g.vec('FLOOR', g.vec('MULTIPLY_ADD', c, 255.0, 0.5))
+    x = g.vec('MINIMUM', g.vec('MAXIMUM', x, 0.0), 255.0)
+    k = g.vec('FLOOR', g.vec('SCALE', x, scale=g.math('DIVIDE', n, 256.0)))
+    # The epsilon keeps exact multiples (k 255 / (n - 1) whole) from flooring a level low
+    out = g.vec('FLOOR', g.vec('ADD', g.vec('SCALE', k, scale=g.math('DIVIDE', 255.0, g.math('SUBTRACT', n, 1.0))), 1e-3))
+    return (g.vec('SCALE', out, scale=1.0 / 255.0),)
+
+
+POSTERIZE_GROUP = ".BPSD Posterize"
+
+
+def posterize_group():
+    """Posterize with Photoshop's levels (2..255), on sRGB-encoded colour."""
+    return _shared_group(
+        POSTERIZE_GROUP,
+        [("Color", 'NodeSocketColor'), ("Levels", 'NodeSocketFloat')],
+        [("Color", 'NodeSocketColor')],
+        _posterize_body,
+    )
+
+
 def _hue_range_body(g, pixel_hue, hue_in, sat_in, light_in, f0, r0, r1, f1, hue, sat, light):
     def turns(a, b):
         return g.math('FRACT', g.math('DIVIDE', g.math('SUBTRACT', a, b), 360.0))
@@ -887,6 +911,21 @@ def update_gradient_map_preview(props, layer_id, settings):
     return found
 
 
+def update_posterize_preview(props, layer_id, levels):
+    """Set a posterize layer's levels in the preview in place, without rebuilding the tree.
+    Returns whether the layer had a posterize node."""
+    ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
+    if ng is None:
+        return False
+    found = False
+    for node in ng.nodes:
+        if (node.type == 'GROUP' and node.get("bpsd_layer_id") == layer_id and node.node_tree is not None
+                and node.node_tree.name == POSTERIZE_GROUP):
+            node.inputs["Levels"].default_value = float(levels)
+            found = True
+    return found
+
+
 # ---------------------------------------------------------------------------
 # PSD tree
 # ---------------------------------------------------------------------------
@@ -1076,7 +1115,15 @@ class _PSDBuilder:
             return self.curves(item, settings, below, y, frame)
         if item.adjustment_type == 'gradient_map':
             return self.gradient_map(item, settings, below, y, frame)
+        if item.adjustment_type == 'posterize':
+            return self.posterize(item, settings, below, y, frame)
         return self.hue_saturation(item, settings, below, y, frame)
+
+    def posterize(self, item, settings, below, y, frame):
+        # Always a node, even at 255 levels: the slider updates it in place (update_posterize_preview)
+        node = self.group_node(posterize_group(), y, frame, item, "Posterize", Color=below,
+                               Levels=float(settings.get("levels", 4)))
+        return node.outputs['Color']
 
     def curves(self, item, settings, below, y, frame):
         tables = curves_tables(settings)

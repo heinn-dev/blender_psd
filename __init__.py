@@ -34,6 +34,10 @@ from . import gradient_editor
 _psd_image_items = []
 _uv_map_items = []
 
+# Adjustment kinds Blender can edit and write back to the PSD
+EDITABLE_ADJUSTMENTS = {'gradient_map', 'posterize'}
+
+
 class BPSD_LayerItem(bpy.types.PropertyGroup):
     name: bpy.props.StringProperty() # type: ignore
     path: bpy.props.StringProperty() # type: ignore
@@ -55,19 +59,44 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     def update_adjustment_data(self, context):
         if not context or not context.scene: return
         if context.scene.bpsd_props.is_applying_update: return
-        # Gradient maps are the one kind Blender can write back; it goes out with the next Save / Save All
+        # Gradient maps and posterize layers can be written back; they go out with the next Save / Save All
+        if self.adjustment_type not in EDITABLE_ADJUSTMENTS:
+            return
+        self.is_adjustment_dirty = True
+        self.is_property_dirty = True
+        # Show it in the node preview right away
+        props = context.scene.bpsd_props
         if self.adjustment_type == 'gradient_map':
-            self.is_gradient_dirty = True
-            self.is_property_dirty = True
-            # Show it in the node preview right away
-            node_ops.update_gradient_map_preview(context.scene.bpsd_props, self.layer_id, self.get_gradient())
+            node_ops.update_gradient_map_preview(props, self.layer_id, self.get_gradient())
+        else:
+            node_ops.update_posterize_preview(props, self.layer_id, self.posterize_levels)
 
     # Adjustment layers: photoshopapi's type name ("hue_saturation", "curves", ...)
     # and, for the kinds it decodes, the settings as JSON (psd_engine._adjustment_info).
-    # Gradient maps are editable through get_gradient() / set_gradient().
+    # Gradient maps are editable through get_gradient() / set_gradient(), posterize through posterize_levels.
     adjustment_type: bpy.props.StringProperty() # type: ignore
     adjustment_data: bpy.props.StringProperty(update=update_adjustment_data) # type: ignore
-    is_gradient_dirty: bpy.props.BoolProperty(default=False) # type: ignore
+    is_adjustment_dirty: bpy.props.BoolProperty(default=False) # type: ignore
+
+    def _adjustment_settings(self):
+        try:
+            return json.loads(self.adjustment_data) if self.adjustment_data else None
+        except ValueError:
+            return None
+
+    def _set_posterize_levels(self, value):
+        settings = self._adjustment_settings()
+        if self.adjustment_type != 'posterize' or settings is None or settings.get("levels") == value:
+            return
+        settings["levels"] = int(value)
+        self.adjustment_data = json.dumps(settings, separators=(',', ':'))
+
+    posterize_levels: bpy.props.IntProperty(
+        name="Levels", description="Number of tonal levels per color channel",
+        min=2, max=255,
+        get=lambda self: int((self._adjustment_settings() or {}).get("levels", 4)),
+        set=lambda self, value: self._set_posterize_levels(value),
+    ) # type: ignore
 
     def get_gradient(self):
         """Gradient map settings as a dict (psd_engine._gradient_map_settings format: method, reversed, dithered,
@@ -803,6 +832,8 @@ classes = (
     ui_ops.BPSD_OT_save_layer,
     ui_ops.BPSD_OT_save_all_layers,
     ui_ops.BPSD_OT_add_gradient_map,
+    ui_ops.BPSD_OT_add_posterize,
+    panels.BPSD_MT_add_adjustment,
     gradient_editor.BPSD_OT_open_gradient_editor,
     gradient_editor.BPSD_OT_gradient_editor,
     ui_ops.BPSD_OT_clean_orphans,

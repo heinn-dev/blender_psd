@@ -733,10 +733,10 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
                 (item.layer_id == 0 and item.path in saved_paths):
             item.is_property_dirty = False
             item.is_bpsd_dirty = False
-            item.is_gradient_dirty = False
+            item.is_adjustment_dirty = False
         elif (item.layer_id, item.path) in prop_keys:
             item.is_property_dirty = False
-            item.is_gradient_dirty = False
+            item.is_adjustment_dirty = False
 
 
 def perform_save_images(context, psd_path, images, property_items=None, force=False, allow_push=True):
@@ -747,13 +747,20 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
 
     def pending_gradient(item):
         # Only gradients edited in Blender are rewritten, others keep Photoshop's data
-        if item is None or not item.is_gradient_dirty:
+        if item is None or not item.is_adjustment_dirty or item.adjustment_type != 'gradient_map':
             return None
         return item.get_gradient()
 
+    def pending_posterize(item):
+        if item is None or not item.is_adjustment_dirty or item.adjustment_type != 'posterize' \
+                or not item.adjustment_data:
+            return None
+        return {'levels': item.posterize_levels}
+
     def pending_curve(item):
         # The editor's curve goes into the layer's XMP along with the gradient it was fitted to
-        if item is None or not item.is_gradient_dirty or item.layer_id <= 0:
+        if item is None or not item.is_adjustment_dirty or item.adjustment_type != 'gradient_map' \
+                or item.layer_id <= 0:
             return None
         from . import gradient_editor
         record = gradient_editor.find_record(props, psd_path, item.layer_id)
@@ -811,6 +818,7 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
             'name': item.name if item else layer_path,
             'gradient': pending_gradient(item),
             'gradient_curve': pending_curve(item),
+            'posterize': pending_posterize(item),
         })
         valid_images.append(img)
     
@@ -835,6 +843,7 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 'opacity': item.opacity,
                 'gradient': pending_gradient(item),
                 'gradient_curve': pending_curve(item),
+                'posterize': pending_posterize(item),
             })
             valid_prop_items.append(item)
 
@@ -1129,30 +1138,19 @@ def has_unsaved_changes(props):
                and img.get("psd_path") == props.active_psd_path)
 
 
-class BPSD_OT_add_gradient_map(bpy.types.Operator):
-    bl_idname = "bpsd.add_gradient_map"
-    bl_label = "Add Gradient Map"
-    bl_description = "Add a gradient map layer to the PSD above the active layer (at the top if none is active)"
+class _AddAdjustmentLayer:
+    """Shared body of the Add <adjustment> operators: create(psd_path, above_id, above_path) adds the layer
+    to the file and returns its id."""
     bl_options = {'REGISTER'}
-
-    layer_name: bpy.props.StringProperty(name="Name", default="Gradient Map") # type: ignore
-    # Optional settings in psd_engine._gradient_map_settings' format, black to white if empty
-    gradient_json: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'}) # type: ignore
 
     @classmethod
     def poll(cls, context):
         props = context.scene.bpsd_props
         return bool(props.active_psd_path) and os.path.exists(props.active_psd_path)
 
-    def execute(self, context):
+    def add_layer(self, context, create):
         props = context.scene.bpsd_props
         psd_path = props.active_psd_path
-
-        try:
-            settings = json.loads(self.gradient_json) if self.gradient_json else None
-        except ValueError as e:
-            self.report({'ERROR'}, f"Invalid gradient JSON: {e}")
-            return {'CANCELLED'}
 
         # A direct sync still running would have Photoshop save over the layer we add
         if ps_bridge.job_in_flight():
@@ -1164,7 +1162,7 @@ class BPSD_OT_add_gradient_map(bpy.types.Operator):
         if has_unsaved_changes(props):
             bpy.ops.bpsd.save_all_layers('EXEC_DEFAULT', direct_sync=False)
             if has_unsaved_changes(props):
-                self.report({'ERROR'}, "Could not save pending changes, gradient map not added.")
+                self.report({'ERROR'}, f"Could not save pending changes, '{self.layer_name}' not added.")
                 return {'CANCELLED'}
 
         above_id, above_path = 0, ""
@@ -1173,9 +1171,9 @@ class BPSD_OT_add_gradient_map(bpy.types.Operator):
             above_id, above_path = active.layer_id, active.path
 
         try:
-            new_id = psd_engine.add_gradient_map(psd_path, settings, self.layer_name, above_id, above_path)
+            new_id = create(psd_path, above_id, above_path)
         except Exception as e:
-            self.report({'ERROR'}, f"Could not add the gradient map: {e}")
+            self.report({'ERROR'}, f"Could not add '{self.layer_name}': {e}")
             return {'CANCELLED'}
 
         refreshed = False
@@ -1197,6 +1195,38 @@ class BPSD_OT_add_gradient_map(bpy.types.Operator):
         else:
             self.report({'INFO'}, f"Added '{self.layer_name}'.")
         return {'FINISHED'}
+
+
+class BPSD_OT_add_gradient_map(_AddAdjustmentLayer, bpy.types.Operator):
+    bl_idname = "bpsd.add_gradient_map"
+    bl_label = "Add Gradient Map"
+    bl_description = "Add a gradient map layer to the PSD above the active layer (at the top if none is active)"
+
+    layer_name: bpy.props.StringProperty(name="Name", default="Gradient Map") # type: ignore
+    # Optional settings in psd_engine._gradient_map_settings' format, black to white if empty
+    gradient_json: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'}) # type: ignore
+
+    def execute(self, context):
+        try:
+            settings = json.loads(self.gradient_json) if self.gradient_json else None
+        except ValueError as e:
+            self.report({'ERROR'}, f"Invalid gradient JSON: {e}")
+            return {'CANCELLED'}
+        return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_gradient_map(
+            path, settings, self.layer_name, above_id, above_path))
+
+
+class BPSD_OT_add_posterize(_AddAdjustmentLayer, bpy.types.Operator):
+    bl_idname = "bpsd.add_posterize"
+    bl_label = "Add Posterize"
+    bl_description = "Add a posterize layer to the PSD above the active layer (at the top if none is active)"
+
+    layer_name: bpy.props.StringProperty(name="Name", default="Posterize") # type: ignore
+    levels: bpy.props.IntProperty(name="Levels", default=4, min=2, max=255) # type: ignore
+
+    def execute(self, context):
+        return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_posterize(
+            path, self.levels, self.layer_name, above_id, above_path))
 
 
 class BPSD_OT_clean_orphans(bpy.types.Operator):

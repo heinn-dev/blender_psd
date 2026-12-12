@@ -10,6 +10,7 @@ _ADJUSTMENT_ICONS = {
     'hue_saturation': 'MOD_HUE_SATURATION',
     'curves': 'FCURVE',
     'gradient_map': 'COLOR',
+    'posterize': 'IPO_CONSTANT',
 }
 
 
@@ -156,6 +157,9 @@ def draw_layer_panel(layout, props, item):
 
     if item.adjustment_type == 'gradient_map':
         draw_gradient_map(col, item)
+    elif item.adjustment_type == 'posterize' and item.adjustment_data:
+        box = col.box()
+        box.prop(item, "posterize_levels", slider=True)
 
     paint_mask_ops.draw_paint_mask(col, bpy.context, props)
 
@@ -172,6 +176,16 @@ def draw_layer_panel(layout, props, item):
     header.label(text="Layer Tools")
     if body is not None:
         draw_layer_tools(body.column(), props, item, visualized)
+
+
+class BPSD_MT_add_adjustment(bpy.types.Menu):
+    bl_label = "Add Adjustment Layer"
+    bl_description = "Add an adjustment layer to the PSD above the active layer"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator("bpsd.add_gradient_map", text="Gradient Map", icon=_ADJUSTMENT_ICONS['gradient_map'])
+        layout.operator("bpsd.add_posterize", text="Posterize", icon=_ADJUSTMENT_ICONS['posterize'])
 
 
 def draw_gradient_map(col, item):
@@ -371,7 +385,7 @@ class BPSD_PT_main_panel(bpy.types.Panel):
         icon_interp = 'ALIASED' if props.use_closest_interpolation else 'ANTIALIASED'
         row.prop(props, "use_closest_interpolation", text="", icon=icon_interp, toggle=True)
 
-        layout.operator("bpsd.add_gradient_map", icon='ADD')
+        layout.menu("BPSD_MT_add_adjustment", icon='ADD')
 
         row = layout.row(align=True)
 
