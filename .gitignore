@@ -3,7 +3,6 @@ __pycache__/
 *$py.class
 *.psd
 *.md
-*.whl
 *.txt
 !conductor/**/*.md
 !conductor/**/*.json
