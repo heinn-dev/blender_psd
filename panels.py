@@ -2,15 +2,24 @@ import bpy
 import os
 from . import ui_ops
 from . import ps_bridge
+from . import node_ops
+from . import paint_mask_ops
 
-def get_icon(layer_type):
-    match layer_type:
+_ADJUSTMENT_ICONS = {
+    'hue_saturation': 'MOD_HUE_SATURATION',
+    'curves': 'FCURVE',
+    'gradient_map': 'COLOR',
+}
+
+
+def get_icon(item):
+    match item.layer_type:
         case 'GROUP':
             return 'FILE_FOLDER'
         case 'SMART':
             return 'OUTLINER_DATA_LATTICE'
         case 'ADJUSTMENT':
-            return 'CURVE_DATA'
+            return _ADJUSTMENT_ICONS.get(item.adjustment_type, 'CURVE_DATA')
         case 'UNKNOWN':
             return 'FILE'
     return 'IMAGE_DATA'
@@ -27,7 +36,7 @@ def draw_layer_item(layout, props, item, index, current_indent):
     is_active_row = (index == props.active_layer_index)
 
     ind = current_indent
-    icon = get_icon(item.layer_type)
+    icon = get_icon(item)
     
     if item.layer_type == "GROUP":
         ind -= 1
@@ -101,7 +110,7 @@ def draw_layer_item(layout, props, item, index, current_indent):
 def draw_layer_panel(layout, props, item):
     item = props.layer_list[props.active_layer_index]
 
-    icon = get_icon(item.layer_type)
+    icon = get_icon(item)
     layout.label(text=f"{item.name}", icon=icon)
     
     box = layout.box()
@@ -117,7 +126,10 @@ def draw_layer_panel(layout, props, item):
     sub_row = row.row(align=True)
     sub_row.alignment = 'LEFT'
     
-    if item.layer_type == 'ADJUSTMENT':
+    # Adjustments the preview can compute use their real blend mode; the rest
+    # get a stand-in colour with its own mode (Adjustment Visualization below)
+    visualized = item.layer_type == 'ADJUSTMENT' and not node_ops.is_live_adjustment(item)
+    if visualized:
         sub_row.prop(item, "adj_vis_blend_mode", text="")
     else:
         sub_row.prop(item, "blend_mode", text="")
@@ -134,55 +146,85 @@ def draw_layer_panel(layout, props, item):
         op.layer_id = item.layer_id
     
     row = col.row()
-    # row.alignment = 'LEFT'
     row.prop(item, "opacity", text="Opacity", slider=True)
     row.scale_y = 0.8
 
     row = col.row()
+    row.scale_y = 0.8
+    row.operator("bpsd.rename_layer", text="Rename", icon='GREASEPENCIL')
+
+    paint_mask_ops.draw_paint_mask(col, bpy.context, props)
+
+    # A channel edit in progress must stay finishable with the tools collapsed.
+    if item.layer_type == 'LAYER' and item.temp_channel_active:
+        row = col.row(align=True)
+        row.alert = True
+        row.operator("bpsd.save_channels", text="Save Channels", icon='FILE_TICK')
+        row.operator("bpsd.cancel_channels", text="Cancel", icon='X')
+
+    # One switch for every layer (a scene property), so it stays open or
+    # closed while clicking through the list.
+    header, body = col.panel_prop(props, "show_layer_tools")
+    header.label(text="Layer Tools")
+    if body is not None:
+        draw_layer_tools(body.column(), props, item, visualized)
+
+
+def draw_layer_tools(col, props, item, visualized):
+    row = col.row()
     row.prop(item, "uv_override", text="UV Override")
     row.scale_y = 0.8
 
-    row = col.row(align=True)
-    row.operator("bpsd.rename_layer", text="Rename", icon='GREASEPENCIL')
+    row = col.row()
+    row.scale_y = 0.8
     clip_text = "Remove Clipping" if item.is_clipping_mask else "Set Clipping"
     clip_icon = 'UNLINKED' if item.is_clipping_mask else 'LINKED'
     row.operator("bpsd.set_clipping_mask", text=clip_text, icon=clip_icon)
-    row.scale_y = 0.8
 
-    if item.layer_type == 'ADJUSTMENT':
-        col.separator()
+    if visualized:
         box_adj = col.box()
         box_adj.label(text="Adjustment Visualization")
         row = box_adj.row()
         row.prop(item, "adj_vis_color", text="")
         row.prop(item, "adj_vis_alpha", text="Alpha", slider=True)
-    
-    # Channel Editing UI
-    if item.layer_type in {'LAYER'}:
-        # layout.separator()
-        # box_ch = layout.box()
-        box_ch = box.column();
-        row = box_ch.row(align=True)
-        row.enabled = not item.temp_channel_active
+
+    if item.layer_type == 'LAYER' and not item.temp_channel_active:
+        col.separator(factor=0.5)
+        row = col.row(align=True)
         row.scale_y = 0.8
         row.prop(item, "temp_channel_r", toggle=True)
         row.prop(item, "temp_channel_g", toggle=True)
         row.prop(item, "temp_channel_b", toggle=True)
         row.prop(item, "temp_channel_a", toggle=True)
-        
-        row = box_ch.row()
-        if item.temp_channel_active:
-             row.alert = True
-             row.operator("bpsd.save_channels", text="Save Channels", icon='FILE_TICK')
-             row = box_ch.row()
-             row.operator("bpsd.cancel_channels", text="Cancel", icon='X')
-        else:
-             op_row = row.row()
-             all_selected = item.temp_channel_r and item.temp_channel_g and item.temp_channel_b and item.temp_channel_a
-             none_selected = not (item.temp_channel_r or item.temp_channel_g or item.temp_channel_b or item.temp_channel_a)
-             op_row.enabled = not (all_selected or none_selected)
-             op_row.operator("bpsd.edit_channels", text="Edit Channels", icon='IMAGE_DATA')
-    
+        row = col.row()
+        row.scale_y = 0.8
+        all_selected = item.temp_channel_r and item.temp_channel_g and item.temp_channel_b and item.temp_channel_a
+        none_selected = not (item.temp_channel_r or item.temp_channel_g or item.temp_channel_b or item.temp_channel_a)
+        row.enabled = not (all_selected or none_selected)
+        row.operator("bpsd.edit_channels", text="Edit Channels", icon='IMAGE_DATA')
+
+    if item.layer_type == 'LAYER' or props.active_is_mask:
+        col.separator(factor=0.5)
+        col.label(text="Bake to Mask:" if props.active_is_mask else "Bake to Layer:")
+        grid = col.grid_flow(row_major=True, columns=3, even_columns=True, align=True)
+        grid.scale_y = 0.8
+        grid.operator("bpsd.bake_ao", text="AO")
+        op = grid.operator("bpsd.bake_lighting", text="Gloss")
+        op.kind = 'GLOSSY'
+        op = grid.operator("bpsd.bake_lighting", text="Diffuse")
+        op.kind = 'DIFFUSE'
+        grid = col.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.scale_y = 0.8
+        for kind, text, dist, contrast in (
+            ('CONCAVE', "Concavity", 0.1, 2.0),
+            ('CONVEX', "Convexity", 0.1, 2.0),
+            ('THICKNESS', "Thickness", 0.5, 1.0),
+            ('EDGES', "Sharp Edges", 0.02, 4.0),
+        ):
+            op = grid.operator("bpsd.bake_curvature", text=text)
+            op.kind = kind
+            op.distance, op.contrast, op.invert = dist, contrast, False
+
 
 class BPSD_PT_main_panel(bpy.types.Panel):
     bl_label = "Photoshop Sync"

@@ -8,6 +8,88 @@ import photoshopapi as psapi
 # digest the caller already has, so it can skip the upload and the repack.
 UNCHANGED = object()
 
+def _layer_classes(base):
+    """The 8/16/32-bit classes of an adjustment photoshopapi decodes. Older
+    wheels have none, and an undecodable layer comes back as a plain
+    AdjustmentLayer of the right adjustment_type."""
+    return tuple(getattr(psapi, f"{base}_{bits}") for bits in ("8bit", "16bit", "32bit")
+                 if hasattr(psapi, f"{base}_{bits}"))
+
+
+_HUE_SAT_LAYERS = _layer_classes("HueSaturationLayer")
+_CURVES_LAYERS = _layer_classes("CurvesLayer")
+_GRADIENT_MAP_LAYERS = _layer_classes("GradientMapLayer")
+
+
+def _hue_sat_settings(layer):
+    def hsl(v):
+        return [v.hue, v.saturation, v.lightness]
+
+    return {
+        "colorize": bool(layer.colorize),
+        "colorization": hsl(layer.colorization),
+        "master": hsl(layer.master),
+        # falloff start, range start, range end, falloff end (degrees), then hue, saturation, lightness
+        "ranges": [[r.falloff_start, r.range_start, r.range_end, r.falloff_end] + hsl(r.values)
+                   for r in layer.ranges],
+    }
+
+
+def _curves_settings(layer):
+    def points(curve):
+        return [[p.input, p.output] for p in curve]
+
+    # 0-255 in any bit depth. Grayscale documents keep their curve in channels[0].
+    return {"master": points(layer.master), "channels": [points(c) for c in layer.channels]}
+
+
+def _gradient_map_settings(layer):
+    # Noise gradients are random; their stops don't describe them
+    if layer.is_noise or not layer.color_stops:
+        return None
+    stops = []
+    for s in layer.color_stops:
+        if s.color_space != 0:
+            return None            # only RGB stop colours are converted
+        r, g, b = s.color[:3]
+        # midpoint shapes the run from the previous stop into this one (measured in Photoshop)
+        stops.append([s.location, s.midpoint, r / 65535, g / 65535, b / 65535])
+    # Transparency stops are left out: Photoshop's gradient maps ignore them
+    return {
+        "method": str(layer.method).rpartition('.')[2],
+        "reversed": bool(layer.reversed),
+        "smoothness": layer.smoothness,
+        "stops": stops,
+    }
+
+
+def _adjustment_info(layer):
+    """(adjustment type name, decoded settings or None) of an adjustment layer."""
+    kind = str(getattr(layer, 'adjustment_type', '')).rpartition('.')[2]
+    if isinstance(layer, _HUE_SAT_LAYERS):
+        return kind, _hue_sat_settings(layer)
+    if isinstance(layer, _CURVES_LAYERS):
+        return kind, _curves_settings(layer)
+    if isinstance(layer, _GRADIENT_MAP_LAYERS):
+        return kind, _gradient_map_settings(layer)
+    return kind, None
+
+
+def _mask_is_blank(layer):
+    """A mask with no pixels and a white default masks nothing.
+
+    Photoshop gives every new adjustment layer one of these. Checks the bounds
+    only, so no mask data is read.
+    """
+    try:
+        w, h = layer.mask_width, layer.mask_height
+        w = w() if callable(w) else w
+        h = h() if callable(h) else h
+        return (w == 0 or h == 0) and layer.mask_default_color == 255
+    except Exception:
+        return False
+
+
 def read_file(path):
     try:
         layered_file = psapi.LayeredFile.read(path)
@@ -17,6 +99,7 @@ def read_file(path):
             index_path = f"{current_index_path}/{child_index}" if current_index_path else str(child_index)
 
             is_group = False
+            adjustment_type, adjustment_data = "", None
 
             match layer:
                 case psapi.GroupLayer_8bit():
@@ -24,6 +107,7 @@ def read_file(path):
                     is_group = True
                 case psapi.AdjustmentLayer_8bit():
                     layer_type = "ADJUSTMENT"
+                    adjustment_type, adjustment_data = _adjustment_info(layer)
                 case psapi.SmartObjectLayer_8bit():
                     layer_type = "SMART"
                 case psapi.Layer_8bit():
@@ -44,12 +128,16 @@ def read_file(path):
                 "path": index_path,
                 "layer_type": layer_type,
                 "has_mask": has_mask,
+                "mask_disabled": bool(has_mask and getattr(layer, 'mask_disabled', False)),
+                "mask_blank": bool(has_mask and _mask_is_blank(layer)),
                 "is_clipping_mask": layer.clipping_mask,
                 "is_visible": layer.is_visible,
                 "hidden_by_parent": not parent_visible,
                 "layer_id" : layer.layer_id,
                 "blend_mode": str(layer.blend_mode).replace("BlendMode.", "").strip(),
                 "opacity": layer.opacity,
+                "adjustment_type": adjustment_type,
+                "adjustment_data": adjustment_data,
                 "children": []
             }
 
@@ -399,6 +487,10 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
         
         mode_map = {
             'NORMAL': BM.normal,
+            'DISSOLVE': BM.dissolve,
+            'DARKERCOLOR': BM.darkercolor,
+            'LIGHTERCOLOR': BM.lightercolor,
+            'HARDMIX': BM.hardmix,
             'PASSTHROUGH': BM.passthrough,
             'MULTIPLY': BM.multiply,
             'SCREEN': BM.screen,

@@ -192,11 +192,130 @@ def paint_stroke_active():
                 return True
     return False
 
+# Half an 8-bit level: absorbs float rounding, still catches a 1-level edit.
+# (Save's 0-1 -> 0-255 conversion round-trips every level exactly.)
+_MATCH_TOLERANCE = 0.5 / 255.0
+
+def pixels_match(img, pixels):
+    """True if `img` already holds `pixels` and has no unsaved paint.
+
+    A reload that would write identical pixels can skip the write - and with
+    it commit_external_pixels, which clears the undo history. That is the
+    common case right after a save, when Photoshop hands back what Blender
+    just wrote. Costs one foreach_get and an in-place diff (no full-size
+    temporaries beyond the read buffer).
+    """
+    if img.is_dirty or pixels is None:
+        return False
+    n = img.size[0] * img.size[1] * 4
+    if n == 0 or len(pixels) != n:
+        return False
+    cur = np.empty(n, dtype=np.float32)
+    img.pixels.foreach_get(cur)
+    np.subtract(cur, pixels, out=cur)
+    np.abs(cur, out=cur)
+    return float(cur.max()) <= _MATCH_TOLERANCE
+
+def commit_external_pixels(context, images):
+    """Pack images whose pixels were just rewritten from Python, and make that
+    rewrite a hard floor for undo.
+
+    Texture-paint undo stores each step as a full image snapshot in which
+    tiles a stroke did not touch are shared with the previous step. Pixels
+    written with foreach_set bypass that, so undoing the first stroke after a
+    reload put back pre-reload tiles across the whole image - and undoing
+    further restored the old layer outright.
+
+    Inverting twice routes the new pixels through Blender's own image undo, so
+    the latest image step holds them. Then the history before that point is
+    trimmed: those steps describe pixels that no longer exist, and the reload
+    is not meant to be undoable. Undo still works for anything done after.
+
+    Call it after foreach_set and before (instead of) pack(): the inverts dirty
+    the image, and packing here clears that so nothing reads as unsaved paint.
+    """
+    images = [img for img in images if img]
+    if not images:
+        return
+
+    wm = bpy.context.window_manager
+    window = context.window or (wm.windows[0] if wm and wm.windows else None)
+    prefs = bpy.context.preferences
+    undo_steps = prefs.edit.undo_steps
+
+    # Background runs have no undo stack, and image.invert crashes without one.
+    if window is not None and undo_steps > 0 and not bpy.app.background:
+        try:
+            for img in images:
+                with bpy.context.temp_override(window=window, edit_image=img):
+                    bpy.ops.image.invert(invert_r=True)
+                    bpy.ops.image.invert(invert_r=True)
+
+            was_dirty = prefs.is_dirty
+            with bpy.context.temp_override(window=window):
+                # The step limit is applied before a push and always keeps one
+                # global step to restore from: push it, then trim back to it.
+                bpy.ops.ed.undo_push(message="BPSD Reload")
+                prefs.edit.undo_steps = 1
+                try:
+                    bpy.ops.ed.undo_push(message="BPSD Reload")
+                finally:
+                    prefs.edit.undo_steps = undo_steps
+            if not was_dirty:
+                try:
+                    prefs.is_dirty = False
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"BPSD: could not reset undo history after reload: {e}")
+
+    for img in images:
+        try:
+            img.pack()
+        except Exception as e:
+            print(f"BPSD: could not pack {img.name}: {e}")
+
+def _set_image_keep_view(context, area, image):
+    """Show `image` in `area` without jumping to that image's own pan/zoom.
+
+    The Image Editor remembers a view per image, so clicking through layers
+    hopped around. RNA exposes the zoom but not the pan offset, so the view is
+    carried over as zoom + the image point under the editor's centre:
+    view_all zeroes the offset, view_zoom_ratio sets the zoom without moving
+    it, and view_pan shifts by the difference.
+    """
+    space = area.spaces.active
+    old_image = space.image
+    region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+
+    saved = None
+    if old_image is not None and old_image != image and region is not None:
+        zoom = space.zoom[0]
+        # inf / 0 until the editor has drawn once: nothing to carry over.
+        if 0.0 < zoom < 1e6:
+            cx, cy = region.view2d.region_to_view(region.width / 2, region.height / 2)
+            saved = (zoom, cx, cy)
+
+    space.image = image
+
+    if saved is None or image is None or image.size[0] == 0:
+        return
+
+    zoom, cx, cy = saved
+    w, h = image.size
+    try:
+        with context.temp_override(area=area, region=region):
+            bpy.ops.image.view_all()
+            bpy.ops.image.view_zoom_ratio(ratio=zoom)
+            bpy.ops.image.view_pan(offset=((cx - 0.5) * w, (cy - 0.5) * h))
+    except Exception as e:
+        print(f"BPSD: could not keep the image view: {e}")
+
 def focus_image_editor(context, image):
     if context.screen:
         for area in context.screen.areas:
             if area.type == 'IMAGE_EDITOR':
-                area.spaces.active.image = image
+                _set_image_keep_view(context, area, image)
                 break
 
     # Only layer images become the paint target. The flattened composite is
@@ -446,7 +565,8 @@ class BPSD_OT_load_layer(bpy.types.Operator):
     bl_idname = "bpsd.load_layer"
     bl_label = "Load Layer"
     bl_description = "Load this PSD layer from disk"
-    bl_options = {'REGISTER', 'UNDO'}
+    # Not undoable: see commit_external_pixels.
+    bl_options = {'REGISTER'}
 
     layer_path: bpy.props.StringProperty() # type: ignore
     layer_id: bpy.props.IntProperty(default=0) # type: ignore
@@ -470,6 +590,7 @@ class BPSD_OT_load_layer(bpy.types.Operator):
 
         layer_idx = props.active_layer_index
         img = find_loaded_image(psd_path, layer_idx, is_mask, self.layer_id)
+        existed = img is not None
 
         if not img:
             psd_name = props.active_psd_path.replace("\\", "/")
@@ -482,15 +603,22 @@ class BPSD_OT_load_layer(bpy.types.Operator):
             img = bpy.data.images.new(img_name, width=w, height=h, alpha=True)
         else: img_name = target_layer
 
+        same = existed and pixels_match(img, pixels)
+
         if img.size[0] != w or img.size[1] != h:
             img.scale(w, h)
 
-        if len(pixels) > 0:
+        if len(pixels) > 0 and not same:
             img.pixels.foreach_set(pixels)
 
         tag_image(img, psd_path, target_layer, layer_idx, is_mask, self.layer_id)
         img[SRC_DIGEST] = digest
-        img.pack()
+        if same:
+            pass
+        elif existed:
+            commit_external_pixels(context, [img])
+        else:
+            img.pack()
 
         _set_colorspace(img, 'Non-Color' if is_mask else 'sRGB')
 
@@ -1069,12 +1197,20 @@ class BPSD_OT_reload_all(bpy.types.Operator):
 
         success_count = 0
         unchanged_count = 0
+        written = []
         for req, pixels, digest in psd_engine.read_all_layers(active_psd, requests):
             img = bpy.data.images.get(req['image_name'])
             if not img:
                 continue
 
             if pixels is psd_engine.UNCHANGED:
+                unchanged_count += 1
+                continue
+
+            if pixels_match(img, pixels):
+                # Same pixels under a new digest (e.g. Photoshop resaving
+                # what Blender just saved): leave the image and undo alone.
+                img[SRC_DIGEST] = digest
                 unchanged_count += 1
                 continue
 
@@ -1085,10 +1221,12 @@ class BPSD_OT_reload_all(bpy.types.Operator):
                 img.pixels.foreach_set(pixels)
                 img.update()
                 img[SRC_DIGEST] = digest
-                img.pack()
+                written.append(img)
                 success_count += 1
             except Exception as e:
                 print(f"Failed to update image {img.name}: {e}")
+
+        commit_external_pixels(context, written)
 
         if props.active_psd_image != 'NONE':
             main_img = bpy.data.images.get(props.active_psd_image)
@@ -1136,7 +1274,7 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
     bl_idname = "bpsd.load_all_layers"
     bl_label = "Load All Layers"
     bl_description = "Load textures for all layers in the list"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'REGISTER'}
 
     def execute(self, context):
         props = context.scene.bpsd_props
@@ -1149,6 +1287,11 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
             # still holds the same data - on a structure-change rebuild that is
             # most of them, and each one skipped saves an upload and a repack.
             img = find_loaded_image(active_psd, i, is_mask, item.layer_id)
+            # This runs on Make Nodes and UV Override changes, not just syncs:
+            # never replace unsaved paint, bakes or channel edits with the PSD.
+            if img and (img.is_dirty or item.is_bpsd_dirty):
+                tag_image(img, active_psd, item.path, i, is_mask, item.layer_id)
+                return
             requests.append({
                 'layer_path': item.path,
                 'layer_index': i,
@@ -1178,6 +1321,7 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
 
         count = 0
         unchanged_count = 0
+        rewritten = []
         psd_name = os.path.basename(active_psd)
 
         for req, pixels, digest in psd_engine.read_all_layers(active_psd, requests):
@@ -1195,6 +1339,13 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
                     unchanged_count += 1
                 continue
 
+            existed = img is not None
+            if existed and pixels_match(img, pixels):
+                tag_image(img, active_psd, item.path, idx, is_mask, item.layer_id)
+                img[SRC_DIGEST] = digest
+                unchanged_count += 1
+                continue
+
             if not img:
                 display_name = item.name
                 layer_name = f"{psd_name}/{idx:03d}_{display_name}"
@@ -1210,11 +1361,16 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
 
             tag_image(img, active_psd, item.path, idx, is_mask, item.layer_id)
             img[SRC_DIGEST] = digest
-            img.pack()
+            if existed:
+                rewritten.append(img)
+            else:
+                img.pack()
 
             _set_colorspace(img, 'Non-Color' if is_mask else 'sRGB')
 
             count += 1
+
+        commit_external_pixels(context, rewritten)
 
         self.report({'INFO'}, f"Loaded {count} images ({unchanged_count} unchanged).")
         return {'FINISHED'}

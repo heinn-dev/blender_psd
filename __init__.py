@@ -11,6 +11,7 @@ bl_info = {
 
 
 import os
+import json
 import bpy
 from bpy.app.handlers import persistent # type: ignore
 
@@ -22,6 +23,8 @@ from . import brush_panels
 from . import panels
 from . import node_ops
 from . import channel_ops
+from . import bake_ops
+from . import paint_mask_ops
 
 # Dynamic EnumProperty callbacks must keep the strings they return alive:
 # Blender holds raw pointers into them after the call, and once Python frees a
@@ -37,12 +40,21 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     indent: bpy.props.IntProperty(default=0) # type: ignore
     layer_id: bpy.props.IntProperty(default=0) # type: ignore
     has_mask: bpy.props.BoolProperty(default=False) # type: ignore
+    # False when the mask is switched off in Photoshop: it still loads for painting, but does not mask
+    mask_enabled: bpy.props.BoolProperty(default=True) # type: ignore
+    # True for an untouched (all white) mask; the node preview skips its texture
+    mask_blank: bpy.props.BoolProperty(default=False) # type: ignore
     is_clipping_mask: bpy.props.BoolProperty(default=False) # type: ignore
     is_visible: bpy.props.BoolProperty(default=False) # type: ignore
     hidden_by_parent: bpy.props.BoolProperty(default=False) # type: ignore
     clip_base_index: bpy.props.IntProperty(default=-1) # type: ignore
     is_property_dirty: bpy.props.BoolProperty(default=False) # type: ignore
     is_bpsd_dirty: bpy.props.BoolProperty(default=False) # type: ignore
+
+    # Adjustment layers: photoshopapi's type name ("hue_saturation", "curves", ...)
+    # and, for the kinds it decodes, the read-only settings as JSON
+    adjustment_type: bpy.props.StringProperty() # type: ignore
+    adjustment_data: bpy.props.StringProperty() # type: ignore
 
     # Channel Editing Properties
     temp_channel_active: bpy.props.BoolProperty(default=False) # type: ignore
@@ -71,36 +83,8 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
         update=update_visuals
     ) # type: ignore
     
-    # We need to access get_blend_mode_items, but it's an instance method.
-    # We can use a shared function or just duplicate the items list for the prop, 
-    # but since EnumProperty items can be a function taking (self, context), we can use that.
-    
     def get_adj_blend_mode_items(self, context):
-        return [
-            ('NORMAL', "Normal", ""),
-            ('MULTIPLY', "Multiply", ""),
-            ('SCREEN', "Screen", ""),
-            ('OVERLAY', "Overlay", ""),
-            ('DARKEN', "Darken", ""),
-            ('LIGHTEN', "Lighten", ""),
-            ('COLORDODGE', "Color Dodge", ""),
-            ('COLORBURN', "Color Burn", ""),
-            ('LINEARBURN', "Linear Burn", ""),
-            ('LINEARDODGE', "Linear Dodge (Add)", ""),
-            ('SOFTLIGHT', "Soft Light", ""),
-            ('HARDLIGHT', "Hard Light", ""),
-            ('VIVIDLIGHT', "Vivid Light", ""),
-            ('LINEARLIGHT', "Linear Light", ""),
-            ('PINLIGHT', "Pin Light", ""),
-            ('DIFFERENCE', "Difference", ""),
-            ('EXCLUSION', "Exclusion", ""),
-            ('SUBTRACT', "Subtract", ""),
-            ('DIVIDE', "Divide", ""),
-            ('HUE', "Hue", ""),
-            ('SATURATION', "Saturation", ""),
-            ('COLOR', "Color", ""),
-            ('LUMINOSITY', "Luminosity", ""),
-        ]
+        return node_ops.LAYER_BLEND_ITEMS
 
     adj_vis_blend_mode: bpy.props.EnumProperty(
         name="Vis Blend Mode",
@@ -138,36 +122,9 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     opacity: bpy.props.FloatProperty(default=1.0, min=0.0, max=1.0, update=update_opacity) # type: ignore
 
     def get_blend_mode_items(self, context):
-        items = [
-            ('NORMAL', "Normal", ""),
-            ('MULTIPLY', "Multiply", ""),
-            ('SCREEN', "Screen", ""),
-            ('OVERLAY', "Overlay", ""),
-            ('DARKEN', "Darken", ""),
-            ('LIGHTEN', "Lighten", ""),
-            ('COLORDODGE', "Color Dodge", ""),
-            ('COLORBURN', "Color Burn", ""),
-            ('LINEARBURN', "Linear Burn", ""),
-            ('LINEARDODGE', "Linear Dodge (Add)", ""),
-            ('SOFTLIGHT', "Soft Light", ""),
-            ('HARDLIGHT', "Hard Light", ""),
-            ('VIVIDLIGHT', "Vivid Light", ""),
-            ('LINEARLIGHT', "Linear Light", ""),
-            ('PINLIGHT', "Pin Light", ""),
-            ('DIFFERENCE', "Difference", ""),
-            ('EXCLUSION', "Exclusion", ""),
-            ('SUBTRACT', "Subtract", ""),
-            ('DIVIDE', "Divide", ""),
-            ('HUE', "Hue", ""),
-            ('SATURATION', "Saturation", ""),
-            ('COLOR', "Color", ""),
-            ('LUMINOSITY', "Luminosity", ""),
-        ]
-
         if self.layer_type == 'GROUP':
-            items.insert(1, ('PASSTHROUGH', "Pass Through", ""))
-
-        return items
+            return node_ops.GROUP_BLEND_ITEMS
+        return node_ops.LAYER_BLEND_ITEMS
 
     blend_mode: bpy.props.EnumProperty(
         name="Blend Mode",
@@ -230,6 +187,11 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
         name="Auto-Load",
         description="Automatically load texture when selecting a layer",
         default=True
+    ) # type: ignore
+    show_layer_tools: bpy.props.BoolProperty(
+        name="Layer Tools",
+        description="Show UV override, clipping, channel editing and bake tools for the selected layer",
+        default=False
     ) # type: ignore
     auto_purge: bpy.props.BoolProperty(
         name="Auto-Purge",
@@ -434,10 +396,13 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
 
             sig_parts = []
             for item in props.layer_list:
-                part = f"{item.layer_id}:{item.layer_type}:{item.indent}:{item.is_clipping_mask}:{item.has_mask}:{item.clip_base_index}"
+                part = f"{item.layer_id}:{item.layer_type}:{item.indent}:{item.is_clipping_mask}:{item.has_mask}:{item.mask_enabled}:{item.mask_blank}:{item.clip_base_index}"
 
                 if item.layer_type == 'GROUP':
                     part += f":{item.blend_mode}"
+                elif item.layer_type == 'ADJUSTMENT':
+                    # The settings shape the generated nodes, so a change in Photoshop rebuilds them
+                    part += f":{item.adjustment_type}:{item.adjustment_data}"
 
                 sig_parts.append(part)
             props.structure_signature = "|".join(sig_parts)
@@ -475,8 +440,9 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
         ng = bpy.data.node_groups.get(target_group_name)
         if ng:
             stored_sig = ng.get("bpsd_structure_signature", "")
+            stale = ng.get("bpsd_graph_version") != node_ops.GRAPH_VERSION
 
-            if stored_sig != props.structure_signature:
+            if stale or stored_sig != props.structure_signature:
                 print("BPSD: Structure changed, regenerating nodes...")
                 bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT', wire_material=False)
             else:
@@ -499,12 +465,22 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
             item.layer_type = node['layer_type']
             item.layer_id = node.get('layer_id', 0)
             item.has_mask = node.get('has_mask', False)
+            item.mask_enabled = not node.get('mask_disabled', False)
+            item.mask_blank = node.get('mask_blank', False)
             item.indent = indent
             item.is_clipping_mask = node['is_clipping_mask']
             item.is_visible = node['is_visible']
             item.hidden_by_parent = node.get('hidden_by_parent', False)
-            item.blend_mode = node.get('blend_mode', 'NORMAL').upper()
+            try:
+                item.blend_mode = node.get('blend_mode', 'NORMAL').upper()
+            except TypeError:
+                # A mode the enum does not know must not abort the whole sync
+                print(f"BPSD: Unknown blend mode {node.get('blend_mode')} on {item.name}, using Normal")
+                item.blend_mode = 'NORMAL'
             item.opacity = node.get('opacity', 1.0)
+            item.adjustment_type = node.get('adjustment_type', '')
+            adjustment_data = node.get('adjustment_data')
+            item.adjustment_data = json.dumps(adjustment_data, separators=(',', ':')) if adjustment_data else ''
 
             if node['children']:
                 self.flatten_tree(node['children'], collection, indent + 1)
@@ -786,6 +762,12 @@ classes = (
     channel_ops.BPSD_OT_edit_channels,
     channel_ops.BPSD_OT_save_channels,
     channel_ops.BPSD_OT_cancel_channels,
+    bake_ops.BPSD_OT_bake_ao,
+    bake_ops.BPSD_OT_bake_lighting,
+    bake_ops.BPSD_OT_bake_curvature,
+    paint_mask_ops.BPSD_OT_set_paint_mask,
+    paint_mask_ops.BPSD_OT_clear_paint_mask,
+    paint_mask_ops.BPSD_OT_invert_paint_mask,
 )
 
 @persistent

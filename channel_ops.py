@@ -149,7 +149,7 @@ class BPSD_OT_save_channels(bpy.types.Operator):
             if item.temp_channel_a: source_reshaped[:, 3] = temp_reshaped[:, 3]
         
         source_img.pixels.foreach_set(source_arr.ravel())
-        source_img.pack()
+        ui_ops.commit_external_pixels(context, [source_img])
 
         # Rewritten and repacked in one go, so image_dirty_watcher never sees
         # it dirty: drop the digest here, or a reload would treat the merged

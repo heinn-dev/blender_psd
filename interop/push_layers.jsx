@@ -363,11 +363,12 @@ function bpsdHasMask(layer) {
 
 /*
  * Accessing an invalid name on an ExtendScript enumeration throws rather than
- * returning undefined, so the lookup has to be guarded.
+ * returning undefined, so the lookup has to be guarded. The DOM calls the
+ * Color mode COLORBLEND; every other name matches photoshopapi's.
  */
 function bpsdBlendMode(name) {
     try {
-        var mode = BlendMode[name];
+        var mode = BlendMode[name === "COLOR" ? "COLORBLEND" : name];
         return (mode === undefined) ? null : mode;
     } catch (e) {
         return null;
