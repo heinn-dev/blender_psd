@@ -6,7 +6,7 @@ There's also an approximate live preview of the PSD composite, among some featur
 <img width="305" height="901" alt="image" src="https://github.com/user-attachments/assets/31244df1-3739-485d-abc6-d1c6c4a8a53c" />
 
 ## Download & Install
-### [> Download Latest Release <](https://github.com/heinn-dev/blender_psd/releases/latest/download/release.zip)
+### [> Download Latest Release <](https://github.com/heinn-dev/blender_psd/releases/latest/)
 
 Drag into Blender or go to `Preferences > Add-ons > Install from disk`
 
