@@ -39,9 +39,8 @@ def _stencil_uv_index(mesh, uv_name):
 class BPSD_OT_set_paint_mask(bpy.types.Operator):
     bl_idname = "bpsd.set_paint_mask"
     bl_label = "Paint Inside Layer"
-    bl_description = ("Only allow painting where this layer is opaque (or, for a mask, white), "
-                      "replacing any current paint mask. Works when painting in the 3D viewport. "
-                      "Not saved to the PSD")
+    bl_description = ("Limit painting to where this layer is opaque (for a mask, white), "
+                      "replacing any current paint mask. Applies in the 3D viewport, not saved to the PSD")
     bl_options = {'REGISTER'}
 
     @classmethod
@@ -114,7 +113,7 @@ class BPSD_OT_set_paint_mask(bpy.types.Operator):
 class BPSD_OT_clear_paint_mask(bpy.types.Operator):
     bl_idname = "bpsd.clear_paint_mask"
     bl_label = "Clear Paint Mask"
-    bl_description = "Paint everywhere again"
+    bl_description = "Remove the paint mask"
     bl_options = {'REGISTER'}
 
     def execute(self, context):

@@ -4,6 +4,7 @@ from . import ui_ops
 from . import ps_bridge
 from . import node_ops
 from . import paint_mask_ops
+from . import gradient_editor
 
 _ADJUSTMENT_ICONS = {
     'hue_saturation': 'MOD_HUE_SATURATION',
@@ -153,6 +154,9 @@ def draw_layer_panel(layout, props, item):
     row.scale_y = 0.8
     row.operator("bpsd.rename_layer", text="Rename", icon='GREASEPENCIL')
 
+    if item.adjustment_type == 'gradient_map':
+        draw_gradient_map(col, item)
+
     paint_mask_ops.draw_paint_mask(col, bpy.context, props)
 
     # A channel edit in progress must stay finishable with the tools collapsed.
@@ -168,6 +172,27 @@ def draw_layer_panel(layout, props, item):
     header.label(text="Layer Tools")
     if body is not None:
         draw_layer_tools(body.column(), props, item, visualized)
+
+
+def draw_gradient_map(col, item):
+    gradient = item.get_gradient()
+    box = col.box()
+    if gradient is None:
+        # Noise gradients and non-RGB stops aren't decoded
+        box.label(text="Gradient can only be edited in Photoshop", icon='INFO')
+        return
+    box.label(text=f"Gradient Map ({len(gradient.get('stops', []))} stops)", icon='COLOR')
+    props = bpy.context.scene.bpsd_props
+    row = box.row()
+    row.operator("bpsd.open_gradient_editor", icon='IPO_BEZIER',
+                 text="Edit Curve" if gradient_editor.has_curve(props, item) else "Edit Gradient").layer_id = item.layer_id
+    row = box.row()
+    row.scale_y = 0.8
+    row.prop(item, "gradient_method", text="")
+    row = box.row(align=True)
+    row.scale_y = 0.8
+    row.prop(item, "gradient_reversed", toggle=True)
+    row.prop(item, "gradient_dithered", toggle=True)
 
 
 def draw_layer_tools(col, props, item, visualized):
@@ -258,31 +283,24 @@ class BPSD_PT_main_panel(bpy.types.Panel):
             row.operator("bpsd.stop_sync", icon='X')
         row.enabled = is_valid
 
-        sync_col.operator("bpsd.create_psd", icon='FILE_NEW', text="Create New PSD")
+        # Only what needs attention: a fallback, a skipped layer, something Photoshop did differently
+        if ui_ops.sync_status_is_notable(props.ps_sync_status):
+            sync_col.label(text=props.ps_sync_status, icon='INFO')
 
-        sync_col.label(text=f"Synced: {os.path.basename(props.active_psd_path)}", icon='CHECKMARK')
-
-        row = sync_col.row(align=True)
-        row.prop(props, "auto_sync_incoming", text="Sync from PS", icon='UV_SYNC_SELECT' if props.auto_sync_incoming else 'CANCEL')
-        row.prop(props, "auto_refresh_ps", text="Sync to PS", icon='UV_SYNC_SELECT' if props.auto_refresh_ps else 'CANCEL')
-        row.enabled = is_valid
-
-        row = sync_col.row(align=True)
-
-        sub = row.row(align=True)
-        sub.prop(props, "use_ps_direct_sync", text="Direct Layer Sync",
-                 icon='LINKED' if props.use_ps_direct_sync else 'UNLINKED')
-        sub.enabled = is_valid and ps_bridge.is_available()
-
-        # Independent of the bridge: this just asks Photoshop to open the file.
-        sub = row.row(align=True)
-        sub.prop(props, "open_in_ps_on_connect", text="Open in PS",
-                 icon='FILE_TICK' if props.open_in_ps_on_connect else 'CANCEL')
-        sub.enabled = is_valid
-
-        if props.ps_sync_status:
-            sync_col.label(text=props.ps_sync_status)
-
+        header, body = layout.panel_prop(props, "show_sync_options")
+        header.label(text="Sync Options")
+        if body is not None:
+            col = body.column(align=True)
+            col.enabled = is_valid
+            row = col.row(align=True)
+            row.prop(props, "auto_sync_incoming", text="Sync from PS", icon='UV_SYNC_SELECT' if props.auto_sync_incoming else 'CANCEL')
+            row.prop(props, "auto_refresh_ps", text="Sync to PS", icon='UV_SYNC_SELECT' if props.auto_refresh_ps else 'CANCEL')
+            row = col.row(align=True)
+            sub = row.row(align=True)
+            sub.prop(props, "use_ps_direct_sync", text="Push Directly", icon='LINKED' if props.use_ps_direct_sync else 'UNLINKED')
+            sub.enabled = ps_bridge.is_available()
+            # Independent of the bridge: this just asks Photoshop to open the file.
+            row.prop(props, "open_in_ps_on_connect", text="Open in PS", icon='FILE_TICK' if props.open_in_ps_on_connect else 'CANCEL')
 
         if not is_valid: return
         if len(props.layer_list) == 0: return
@@ -352,6 +370,8 @@ class BPSD_PT_main_panel(bpy.types.Panel):
 
         icon_interp = 'ALIASED' if props.use_closest_interpolation else 'ANTIALIASED'
         row.prop(props, "use_closest_interpolation", text="", icon=icon_interp, toggle=True)
+
+        layout.operator("bpsd.add_gradient_map", icon='ADD')
 
         row = layout.row(align=True)
 

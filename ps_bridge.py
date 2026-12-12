@@ -149,6 +149,13 @@ def _layer_spec(update):
     if update.get("opacity") is not None:
         spec["opacity"] = float(update["opacity"])
 
+    # Gradient map settings in psd_engine._gradient_map_settings' format, set through Photoshop's actions
+    if update.get("gradient"):
+        spec["gradient"] = update["gradient"]
+        # The bezier curve behind it, merged into the layer's XMP by the JSX (see layer_xmp)
+        if update.get("gradient_curve"):
+            spec["gradient_curve"] = update["gradient_curve"]
+
     return spec, needs_image
 
 

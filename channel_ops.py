@@ -26,7 +26,7 @@ def ensure_temp_image(context, layer_item, width, height):
 class BPSD_OT_edit_channels(bpy.types.Operator):
     bl_idname = "bpsd.edit_channels"
     bl_label = "Edit Channels"
-    bl_description = "Create a temporary texture to edit specific channels"
+    bl_description = "Edit only the selected channels of the layer, in a temporary image"
     
     def execute(self, context):
         props = context.scene.bpsd_props
@@ -100,7 +100,7 @@ class BPSD_OT_edit_channels(bpy.types.Operator):
 class BPSD_OT_save_channels(bpy.types.Operator):
     bl_idname = "bpsd.save_channels"
     bl_label = "Save Channels"
-    bl_description = "Merge changes back to the layer"
+    bl_description = "Write the edited channels back to the layer"
     
     def execute(self, context):
         props = context.scene.bpsd_props
@@ -179,7 +179,7 @@ class BPSD_OT_save_channels(bpy.types.Operator):
 class BPSD_OT_cancel_channels(bpy.types.Operator):
     bl_idname = "bpsd.cancel_channels"
     bl_label = "Cancel Channel Edit"
-    bl_description = "Discard changes and return to normal mode"
+    bl_description = "Discard the channel edit"
     
     def execute(self, context):
         props = context.scene.bpsd_props

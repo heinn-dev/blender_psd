@@ -47,20 +47,28 @@ function refreshDocument(pathStr) {
  */
         // var viewState = getViewState();
 
-        foundDoc.close(SaveOptions.DONOTSAVECHANGES);
-        
-        var tFile = new File(targetFile.fsName);
-        foundDoc = app.open(tFile);
-        
-        // Wait a moment for the window to be ready
-        // $.sleep(100);
+        // displayDialogs is an application setting that outlives the script that set it: left at ALL by any
+        // script, app.open() below brings up the Open dialog instead of reopening the file
+        var prevDialogs = app.displayDialogs;
+        app.displayDialogs = DialogModes.NO;
+        try {
+            foundDoc.close(SaveOptions.DONOTSAVECHANGES);
 
-        // restoreViewState(viewState);
+            var tFile = new File(targetFile.fsName);
+            foundDoc = app.open(tFile);
 
-        var dummyLayer = foundDoc.artLayers.add();
-        dummyLayer.remove();
+            // Wait a moment for the window to be ready
+            // $.sleep(100);
 
-        foundDoc.save();
+            // restoreViewState(viewState);
+
+            var dummyLayer = foundDoc.artLayers.add();
+            dummyLayer.remove();
+
+            foundDoc.save();
+        } finally {
+            app.displayDialogs = prevDialogs;
+        }
     }
 }
 

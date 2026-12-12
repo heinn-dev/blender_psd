@@ -24,6 +24,7 @@ var bpsdDoc = null;
 var bpsdApplied = [];
 var bpsdSkipped = [];
 var bpsdErrors = [];
+var bpsdNotes = [];
 var bpsdWasDirty = false;
 
 // Reported back so Blender can show where a sync spends its time.
@@ -110,6 +111,12 @@ function bpsdWriteResult(ok, reason) {
         errs.push('"' + bpsdJsonEscape(bpsdErrors[j]) + '"');
     }
     parts.push('"errors":[' + errs.join(",") + ']');
+
+    var notes = [];
+    for (var n = 0; n < bpsdNotes.length; n++) {
+        notes.push('"' + bpsdJsonEscape(bpsdNotes[n]) + '"');
+    }
+    parts.push('"notes":[' + notes.join(",") + ']');
 
     bpsdWriteFile(BPSD_JOB_DIR + "/result.json", "{" + parts.join(",") + "}");
 }
@@ -375,6 +382,131 @@ function bpsdBlendMode(name) {
     }
 }
 
+// ---------------------------------------------------------------- gradient maps
+
+/*
+ * Method and gradient name of the selected gradient map layer. Photoshop 2023
+ * only exposes the layer's raw 'grdm' block (legacyContentData): u16 version,
+ * reversed, dithered, a 4-char method key in version 3 (Classic in version 1),
+ * then the name as a u32 length and UTF-16 characters.
+ */
+function bpsdGradientMapInfo() {
+    var r = new ActionReference();
+    r.putEnumerated(cTID("Lyr "), cTID("Ordn"), cTID("Trgt"));
+    var raw = executeActionGet(r).getList(sid("adjustment")).getObjectValue(0).getData(sid("legacyContentData"));
+    var p = 0;
+    function u8() { return raw.charCodeAt(p++) & 0xff; }
+    function u16() { var hi = u8(); return (hi << 8) | u8(); }
+    function u32() { var hi = u16(); return hi * 65536 + u16(); }
+
+    var version = u16();
+    p += 2;
+    var method = "classic";
+    if (version === 3) {
+        method = typeIDToStringID(charIDToTypeID(raw.substr(p, 4)));
+        p += 4;
+    }
+    var name = "";
+    var len = u32();
+    for (var i = 0; i < len; i++) {
+        var ch = u16();
+        if (ch) name += String.fromCharCode(ch);
+    }
+    return { method: method, name: name };
+}
+
+/*
+ * Replace the selected gradient map's settings. g is psd_engine's format:
+ * { method, reversed, dithered, smoothness, stops: [[location, midpoint, r, g, b]] }
+ * with everything 0..1. Transparency is reset to fully opaque, which gradient
+ * maps ignore anyway; the gradient keeps its name.
+ */
+function bpsdSetGradientMap(g, name) {
+    function clamp01(v) { return Math.max(0, Math.min(1, Number(v))); }
+
+    var colors = new ActionList();
+    for (var i = 0; i < g.stops.length; i++) {
+        var st = g.stops[i];
+        var rgb = new ActionDescriptor();
+        rgb.putDouble(sid("red"), clamp01(st[2]) * 255);
+        rgb.putDouble(sid("grain"), clamp01(st[3]) * 255);
+        rgb.putDouble(sid("blue"), clamp01(st[4]) * 255);
+        var stop = new ActionDescriptor();
+        stop.putObject(sid("color"), sid("RGBColor"), rgb);
+        stop.putEnumerated(sid("type"), sid("colorStopType"), sid("userStop"));
+        stop.putInteger(sid("location"), Math.round(clamp01(st[0]) * 4096));
+        stop.putInteger(sid("midpoint"), Math.round(clamp01(st[1]) * 100));
+        colors.putObject(sid("colorStop"), stop);
+    }
+
+    var transparency = new ActionList();
+    var ends = [0, 4096];
+    for (var t = 0; t < ends.length; t++) {
+        var ts = new ActionDescriptor();
+        ts.putUnitDouble(sid("opacity"), sid("percentUnit"), 100);
+        ts.putInteger(sid("location"), ends[t]);
+        ts.putInteger(sid("midpoint"), 50);
+        transparency.putObject(sid("transferSpec"), ts);
+    }
+
+    var grad = new ActionDescriptor();
+    grad.putString(sid("name"), name || "Custom");
+    grad.putEnumerated(sid("gradientForm"), sid("gradientForm"), sid("customStops"));
+    var smoothness = (g.smoothness === undefined || g.smoothness === null) ? 1 : g.smoothness;
+    grad.putDouble(sid("interfaceIconFrameDimmed"), Math.round(clamp01(smoothness) * 4096));
+    grad.putList(sid("colors"), colors);
+    grad.putList(sid("transparency"), transparency);
+
+    var gm = new ActionDescriptor();
+    gm.putObject(sid("gradient"), sid("gradientClassEvent"), grad);
+    gm.putBoolean(sid("reverse"), !!g.reversed);
+    gm.putBoolean(sid("dither"), !!g.dithered);
+    if (g.method) {
+        gm.putEnumerated(sid("gradientsInterpolationMethod"), sid("gradientInterpolationMethodType"), sid(g.method));
+    }
+
+    var ref = new ActionReference();
+    ref.putEnumerated(sid("contentLayer"), sid("ordinal"), sid("targetEnum"));
+    var desc = new ActionDescriptor();
+    desc.putReference(sid("null"), ref);
+    desc.putObject(sid("to"), sid("gradientMapClass"), gm);
+    executeAction(sid("set"), desc, DialogModes.NO);
+}
+
+function bpsdApplyGradient(layer, g) {
+    bpsdSelectLayer(layer);
+    var before = bpsdGradientMapInfo();
+    bpsdSetGradientMap(g, before.name);
+
+    // Photoshop falls back to another method for one it doesn't have (2023 has no Smooth)
+    if (g.method) {
+        var after = bpsdGradientMapInfo();
+        if (after.method !== g.method) {
+            bpsdNotes.push(layer.name + ": Photoshop used " + after.method + " instead of " + g.method);
+        }
+    }
+}
+
+/*
+ * Keep the bezier curve behind a gradient map in the layer's XMP metadata
+ * (layer_xmp.py reads it back). c = { curve: json, fitted: json }. Merged
+ * with Photoshop's XMP library so anything else in the packet stays.
+ */
+var BPSD_XMP_NS = "http://ns.blenderpsd.org/1.0/";
+
+function bpsdSetGradientCurve(layer, c) {
+    if (ExternalObject.AdobeXMPScript === undefined) {
+        ExternalObject.AdobeXMPScript = new ExternalObject("lib:AdobeXMPScript");
+    }
+    XMPMeta.registerNamespace(BPSD_XMP_NS, "bpsd");
+    var raw = "";
+    try { raw = layer.xmpMetadata.rawData; } catch (e) {}   // throws when the layer has none
+    var meta = raw ? new XMPMeta(raw) : new XMPMeta();
+    meta.setProperty(BPSD_XMP_NS, "gradientCurve", c.curve);
+    meta.setProperty(BPSD_XMP_NS, "gradientFitted", c.fitted || "");
+    layer.xmpMetadata.rawData = meta.serialize(XMPConst.SERIALIZE_OMIT_PACKET_WRAPPER);
+}
+
 /*
  * Read-only: works out what a spec would change, without touching anything.
  *
@@ -430,6 +562,20 @@ function bpsdPlanLayer(spec) {
     var props = bpsdPlanProps(layer, spec);
     var fill = false;
     var clear = false;
+    var gradient = false;
+
+    if (spec.gradient) {
+        // An error, not a skip: the legacy path refuses the same layer, so the edit stays unsaved
+        if (layer.kind !== LayerKind.GRADIENTMAP) {
+            bpsdErrors.push(layer.name + ": not a gradient map layer");
+            return null;
+        }
+        if (!spec.gradient.stops || spec.gradient.stops.length < 2) {
+            bpsdErrors.push(layer.name + ": a gradient map needs at least 2 color stops");
+            return null;
+        }
+        gradient = true;
+    }
 
     if (spec.file || spec.clear) {
         // Clearing and filling a text or smart-object layer would rasterise it.
@@ -452,11 +598,11 @@ function bpsdPlanLayer(spec) {
         }
     }
 
-    if (!fill && !clear && props.blend === null && props.opacity === null) return null;
+    if (!fill && !clear && !gradient && props.blend === null && props.opacity === null) return null;
 
     return {
         spec: spec, layer: layer, how: resolved.how,
-        props: props, fill: fill, clear: clear
+        props: props, fill: fill, clear: clear, gradient: gradient
     };
 }
 
@@ -472,6 +618,20 @@ function bpsdApplyOne(item) {
     if (item.props.blend !== null) layer.blendMode = item.props.blend;
     if (item.props.opacity !== null) layer.opacity = item.props.opacity;
     t = bpsdMark("props", t);
+
+    if (item.gradient) {
+        bpsdApplyGradient(layer, spec.gradient);
+        t = bpsdMark("gradient", t);
+        if (spec.gradient_curve) {
+            // A note, not an error: the gradient is set, the curve stays in the .blend
+            try {
+                bpsdSetGradientCurve(layer, spec.gradient_curve);
+            } catch (e) {
+                bpsdNotes.push(layer.name + ": could not keep the gradient curve in the layer's XMP (" + e + ")");
+            }
+            t = bpsdMark("gradient_curve", t);
+        }
+    }
 
     if (!item.fill && !item.clear) {
         bpsdApplied.push({

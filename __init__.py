@@ -25,6 +25,7 @@ from . import node_ops
 from . import channel_ops
 from . import bake_ops
 from . import paint_mask_ops
+from . import gradient_editor
 
 # Dynamic EnumProperty callbacks must keep the strings they return alive:
 # Blender holds raw pointers into them after the call, and once Python frees a
@@ -51,10 +52,71 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     is_property_dirty: bpy.props.BoolProperty(default=False) # type: ignore
     is_bpsd_dirty: bpy.props.BoolProperty(default=False) # type: ignore
 
+    def update_adjustment_data(self, context):
+        if not context or not context.scene: return
+        if context.scene.bpsd_props.is_applying_update: return
+        # Gradient maps are the one kind Blender can write back; it goes out with the next Save / Save All
+        if self.adjustment_type == 'gradient_map':
+            self.is_gradient_dirty = True
+            self.is_property_dirty = True
+            # Show it in the node preview right away
+            node_ops.update_gradient_map_preview(context.scene.bpsd_props, self.layer_id, self.get_gradient())
+
     # Adjustment layers: photoshopapi's type name ("hue_saturation", "curves", ...)
-    # and, for the kinds it decodes, the read-only settings as JSON
+    # and, for the kinds it decodes, the settings as JSON (psd_engine._adjustment_info).
+    # Gradient maps are editable through get_gradient() / set_gradient().
     adjustment_type: bpy.props.StringProperty() # type: ignore
-    adjustment_data: bpy.props.StringProperty() # type: ignore
+    adjustment_data: bpy.props.StringProperty(update=update_adjustment_data) # type: ignore
+    is_gradient_dirty: bpy.props.BoolProperty(default=False) # type: ignore
+
+    def get_gradient(self):
+        """Gradient map settings as a dict (psd_engine._gradient_map_settings format: method, reversed, dithered,
+        smoothness, stops as [location, midpoint, r, g, b]); None for other layers and for noise gradients."""
+        if self.adjustment_type != 'gradient_map' or not self.adjustment_data:
+            return None
+        try:
+            return json.loads(self.adjustment_data)
+        except ValueError:
+            return None
+
+    def set_gradient(self, gradient):
+        """Replace the gradient map settings, marking them for the next save."""
+        self.adjustment_data = json.dumps(gradient, separators=(',', ':'))
+
+    def _set_gradient_key(self, key, value):
+        gradient = self.get_gradient()
+        if gradient is None or gradient.get(key) == value:
+            return
+        gradient[key] = value
+        self.set_gradient(gradient)
+
+    def _gradient_method_index(self):
+        method = (self.get_gradient() or {}).get("method", "classic")
+        return psd_engine.GRADIENT_METHODS.index(method) if method in psd_engine.GRADIENT_METHODS else 0
+
+    # Panel controls, stored in adjustment_data rather than separately
+    gradient_method: bpy.props.EnumProperty(
+        name="Method",
+        description="Interpolation between the gradient's color stops",
+        items=[
+            ('classic', "Classic", "Photoshop's original interpolation, with midpoints and smoothness"),
+            ('perceptual', "Perceptual", "Interpolate in a perceptual color space"),
+            ('linear', "Linear", "Interpolate in linear light"),
+            ('smooth', "Smooth", "Smooth interpolation between the stops"),
+        ],
+        get=lambda self: self._gradient_method_index(),
+        set=lambda self, value: self._set_gradient_key("method", psd_engine.GRADIENT_METHODS[value]),
+    ) # type: ignore
+    gradient_reversed: bpy.props.BoolProperty(
+        name="Reverse", description="Reverse the gradient",
+        get=lambda self: bool((self.get_gradient() or {}).get("reversed", False)),
+        set=lambda self, value: self._set_gradient_key("reversed", bool(value)),
+    ) # type: ignore
+    gradient_dithered: bpy.props.BoolProperty(
+        name="Dither", description="Add noise to reduce banding",
+        get=lambda self: bool((self.get_gradient() or {}).get("dithered", False)),
+        set=lambda self, value: self._set_gradient_key("dithered", bool(value)),
+    ) # type: ignore
 
     # Channel Editing Properties
     temp_channel_active: bpy.props.BoolProperty(default=False) # type: ignore
@@ -135,11 +197,11 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
 
     visibility_override: bpy.props.EnumProperty(
         name="Visibility Override",
-        description="Override the visibility of this layer in the node tree",
+        description="Visibility of this layer in Blender's node tree",
         items=[
-            ('PSD', "Sync (PSD)", "Use visibility from Photoshop"),
-            ('SHOW', "Always Show", "Force visible in Blender"),
-            ('HIDE', "Always Hide", "Force hidden in Blender"),
+            ('PSD', "Sync (PSD)", "Visibility from the PSD"),
+            ('SHOW', "Always Show", "Always visible in Blender"),
+            ('HIDE', "Always Hide", "Always hidden in Blender"),
         ],
         default='PSD' # type: ignore
     )
@@ -170,7 +232,7 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
 
     uv_override: bpy.props.EnumProperty(
         name="UV Override",
-        description="UV map to use for this layer (empty = use group input)",
+        description="UV map for this layer. Empty uses the group's UV input",
         items=get_uv_map_items,
         update=update_uv_override
     ) # type: ignore
@@ -178,6 +240,8 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
 class BPSD_SceneProperties(bpy.types.PropertyGroup):
     active_psd_path: bpy.props.StringProperty(name="PSD Path", subtype='FILE_PATH') # type: ignore
     layer_list: bpy.props.CollectionProperty(type=BPSD_LayerItem) # type: ignore
+    # Bezier curves behind gradient maps, per PSD and layer ID (gradient_editor.py)
+    gradient_curves: bpy.props.CollectionProperty(type=gradient_editor.BPSD_GradientCurve) # type: ignore
     active_layer_index: bpy.props.IntProperty(default=-1) # type: ignore
     active_layer_path: bpy.props.StringProperty() # type: ignore
     active_is_mask: bpy.props.BoolProperty() # type: ignore
@@ -185,50 +249,49 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
     psd_height: bpy.props.IntProperty() # type: ignore
     auto_load_on_select: bpy.props.BoolProperty(
         name="Auto-Load",
-        description="Automatically load texture when selecting a layer",
+        description="Load the layer's image when the layer is selected",
         default=True
     ) # type: ignore
     show_layer_tools: bpy.props.BoolProperty(
         name="Layer Tools",
-        description="Show UV override, clipping, channel editing and bake tools for the selected layer",
+        description="UV override, clipping, channel editing and bake tools for the selected layer",
         default=False
     ) # type: ignore
     auto_purge: bpy.props.BoolProperty(
         name="Auto-Purge",
-        description="Automatically remove orphan layers on a sync",
+        description="Remove images of layers that are no longer in the PSD when syncing",
         default=True
     ) # type: ignore
     auto_refresh_ps: bpy.props.BoolProperty(
-        name="Auto-Refresh Photoshop",
-        description="Run a JS script to reload the file in Photoshop after saving",
+        name="Sync to Photoshop",
+        description="Update the document in Photoshop after saving",
         default=True
     ) # type: ignore
     auto_sync_incoming: bpy.props.BoolProperty(
-        name="Auto-Sync from Disk",
-        description="Automatically reload textures when the PSD file is saved in Photoshop",
+        name="Sync from Photoshop",
+        description="Reload layers when the PSD file changes on disk",
         default=True
     ) # type: ignore
 
     use_ps_direct_sync: bpy.props.BoolProperty(
-        name="Direct Layer Sync",
+        name="Push Directly",
         description=(
-            "Push only the changed layers into the open Photoshop document via the "
-            "BlenderPSD Sync plugin instead of rebuilding the whole PSD. Much faster, "
-            "keeps Photoshop's undo history, and leaves text layers untouched. "
-            "Falls back automatically when the plugin or the document is unavailable"
+            "Push changed layers directly into the document open in Photoshop instead of "
+            "rewriting the PSD file. Rewrites the file when the document isn't open"
         ),
         default=True
     ) # type: ignore
 
     open_in_ps_on_connect: bpy.props.BoolProperty(
         name="Open in Photoshop",
-        description=(
-            "When you press Sync file, ask a running Photoshop to open the same "
-            "PSD. Photoshop is never launched if it is closed, and focus stays "
-            "in Blender. Direct Layer Sync only engages while Photoshop has the "
-            "document open, so this keeps the fast save path available"
-        ),
+        description="Open the file in Photoshop upon syncing, if Photoshop is running",
         default=True
+    ) # type: ignore
+
+    show_sync_options: bpy.props.BoolProperty(
+        name="Sync Options",
+        description="Settings for syncing with Photoshop",
+        default=False
     ) # type: ignore
 
     ps_sync_status: bpy.props.StringProperty(
@@ -238,20 +301,20 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
     ) # type: ignore
 
     auto_save_on_image_save: bpy.props.BoolProperty(
-        name="Auto-Save on Alt-S",
-        description="Automatically sync to PSD when saving an image in Blender (Alt-S)",
+        name="Save on Image Save",
+        description="Save changes to the PSD when an image is saved (Alt+S)",
         default=False
     ) # type: ignore
 
     auto_save_on_blend_save: bpy.props.BoolProperty(
-        name="Auto-Save on Ctrl-S",
-        description="Automatically sync to PSD when saving the .blend file (Ctrl-S)",
+        name="Save on Blend Save",
+        description="Save changes to the PSD when the .blend file is saved (Ctrl+S)",
         default=True
     ) # type: ignore
 
     use_closest_interpolation: bpy.props.BoolProperty(
-        name="Interpolation",
-        description="Use Closest interpolation for crisp pixels",
+        name="Nearest Neighbor",
+        description="Toggle nearest neighbor filtering for the layer textures",
         default=False,
         update=node_ops.update_interpolation_callback
     ) # type: ignore
@@ -276,7 +339,7 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
     show_cat_misc: bpy.props.BoolProperty(name="Misc", default=True) # type: ignore
     show_frequent_only: bpy.props.BoolProperty(
         name="Faves Only",
-        description="Only show favourite brushes",
+        description="Show only favourite brushes",
         default=False
     ) # type: ignore
 
@@ -290,14 +353,14 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
                 items.append((img.name, img.name, img.filepath))
 
         if not items:
-            items.append(('NONE', "No Loaded PSDs", "Use Image > Open to load a PSD first"))
+            items.append(('NONE', "No Loaded PSDs", "Open a PSD as an image first (Image > Open)"))
 
         _psd_image_items = items
         return items
 
     active_psd_image: bpy.props.EnumProperty(
         name="Source PSD",
-        description="Select a .psd image currently loaded in Blender",
+        description="PSD to sync, from the images loaded in Blender",
         items=get_psd_images,
     ) # type: ignore
 
@@ -313,7 +376,7 @@ class BPSDPreferences(bpy.types.AddonPreferences):
 
     show_quick_brushes: bpy.props.BoolProperty(
         name="Show Quick Brushes Panel",
-        description="Enable the Quick Brushes panel in the 3D View",
+        description="Show the Quick Brushes panel in the 3D View",
         default=True
     ) # type: ignore
 
@@ -327,7 +390,7 @@ class BPSDPreferences(bpy.types.AddonPreferences):
 class BPSD_OT_connect_psd(bpy.types.Operator):
     bl_idname = "bpsd.connect_psd"
     bl_label = "Connect"
-    bl_description = "Keep the selected file in sync"
+    bl_description = "Read the selected PSD's layers and keep them in sync"
 
     def invoke(self, context, event):
         """Only the sidebar button reaches here.
@@ -410,6 +473,8 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
             for item in props.layer_list:
                 if item.layer_id in saved_overrides:
                     item.visibility_override = saved_overrides[item.layer_id]
+
+            gradient_editor.store_psd_curves(props, path, tree_data)
         finally:
             props.is_applying_update = False
 
@@ -529,7 +594,7 @@ class BPSD_OT_highlight_psd(bpy.types.Operator):
 class BPSD_OT_toggle_output_mode(bpy.types.Operator):
     bl_idname = "bpsd.toggle_output_mode"
     bl_label = "Toggle Output"
-    bl_description = "Toggle between Composited Output and raw PSD Preview"
+    bl_description = "Switch the output between Blender's layer composite and the flattened PSD image"
 
     def execute(self, context):
         props = context.scene.bpsd_props
@@ -727,6 +792,7 @@ def ps_status_check():
 classes = (
     BPSDPreferences,
     BPSD_LayerItem,
+    gradient_editor.BPSD_GradientCurve,
     BPSD_SceneProperties,
     BPSD_OT_connect_psd,
     BPSD_OT_stop_sync,
@@ -736,6 +802,9 @@ classes = (
     ui_ops.BPSD_OT_load_layer,
     ui_ops.BPSD_OT_save_layer,
     ui_ops.BPSD_OT_save_all_layers,
+    ui_ops.BPSD_OT_add_gradient_map,
+    gradient_editor.BPSD_OT_open_gradient_editor,
+    gradient_editor.BPSD_OT_gradient_editor,
     ui_ops.BPSD_OT_clean_orphans,
     ui_ops.BPSD_OT_reload_all,
     ui_ops.BPSD_OT_toggle_visibility,
@@ -785,6 +854,59 @@ def bpsd_load_post_handler(dummy):
             props.last_known_mtime_str = "0.0"
             props.structure_signature = ""
 
+# Selecting a layer isn't an undo step (it would sit between every stroke), so an undo that restores the scene
+# from an older step used to bring back that step's selected layer and paint target. Undo / redo keep the
+# selection instead: it's taken before and put back after, by layer ID.
+_undo_selection = None
+
+
+def _selection_of(scene):
+    props = scene.bpsd_props
+    index = props.active_layer_index
+    item = props.layer_list[index] if 0 <= index < len(props.layer_list) else None
+    return {
+        "scene": scene.name, "psd": props.active_psd_path, "index": index,
+        "layer_id": item.layer_id if item else 0, "path": props.active_layer_path, "is_mask": props.active_is_mask,
+    }
+
+
+@persistent
+def bpsd_undo_pre_handler(scene, *args):
+    global _undo_selection
+    try:
+        _undo_selection = _selection_of(scene)
+    except Exception:
+        _undo_selection = None
+
+
+@persistent
+def bpsd_undo_post_handler(scene, *args):
+    want = _undo_selection
+    try:
+        if want is None or want["index"] < 0 or scene.name != want["scene"]:
+            return
+        props = scene.bpsd_props
+        if props.active_psd_path != want["psd"] or _selection_of(scene) == want:
+            return
+        index = -1
+        for i, item in enumerate(props.layer_list):
+            if (want["layer_id"] > 0 and item.layer_id == want["layer_id"]) or \
+                    (want["layer_id"] == 0 and item.path == want["path"]):
+                index = i
+                break
+        if index < 0:
+            return
+        props.active_layer_index = index
+        props.active_layer_path = props.layer_list[index].path
+        props.active_is_mask = want["is_mask"]
+        # The paint target came back from the older step too
+        img = ui_ops.find_loaded_image(props.active_psd_path, index, want["is_mask"], props.layer_list[index].layer_id)
+        if img:
+            ui_ops.focus_image_editor(bpy.context, img)
+    except Exception as e:
+        print(f"BPSD: Could not keep the selected layer through undo: {e}")
+
+
 @persistent
 def bpsd_save_pre_handler(dummy):
     try:
@@ -810,6 +932,10 @@ def register():
     bpy.app.timers.register(ps_status_check, persistent=True)
     bpy.app.handlers.load_post.append(bpsd_load_post_handler)
     bpy.app.handlers.save_pre.append(bpsd_save_pre_handler)
+    bpy.app.handlers.undo_pre.append(bpsd_undo_pre_handler)
+    bpy.app.handlers.redo_pre.append(bpsd_undo_pre_handler)
+    bpy.app.handlers.undo_post.append(bpsd_undo_post_handler)
+    bpy.app.handlers.redo_post.append(bpsd_undo_post_handler)
 
 def unregister():
     global _status_probe
@@ -818,9 +944,16 @@ def unregister():
         bpy.app.handlers.load_post.remove(bpsd_load_post_handler)
     if bpsd_save_pre_handler in bpy.app.handlers.save_pre:
         bpy.app.handlers.save_pre.remove(bpsd_save_pre_handler)
+    for handlers, fn in ((bpy.app.handlers.undo_pre, bpsd_undo_pre_handler),
+                         (bpy.app.handlers.redo_pre, bpsd_undo_pre_handler),
+                         (bpy.app.handlers.undo_post, bpsd_undo_post_handler),
+                         (bpy.app.handlers.redo_post, bpsd_undo_post_handler)):
+        if fn in handlers:
+            handlers.remove(fn)
         
     del bpy.types.Scene.bpsd_props
 
+    gradient_editor.shutdown()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 

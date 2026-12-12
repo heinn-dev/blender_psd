@@ -812,7 +812,8 @@ def gradient_color(settings, t):
         method = 'perceptual'      # Photoshop renders the descriptor's "smooth" as Perceptual
     elif method not in ('linear', 'perceptual'):
         method = 'classic'         # what Photoshop falls back to for a method it doesn't know
-    stops = sorted(settings["stops"])
+    # By location only: stops sharing one (a hard edge) keep their order, as in Photoshop
+    stops = sorted(settings["stops"], key=lambda s: s[0])
     if settings["reversed"]:
         t = 1.0 - t
     vals = [_to_space(s[2:5], method) for s in stops]
@@ -855,9 +856,62 @@ def gradient_samples(settings, budget=32):
                          shown=lambda c: tuple(_srgb_encode(v) for v in c))
 
 
+def fill_gradient_ramp(ramp, settings):
+    """Set a Color Ramp to a gradient map's colours (linear, so it displays right in the editor)."""
+    ramp.color_mode = 'RGB'
+    ramp.interpolation = 'LINEAR'
+    samples = gradient_samples(settings)
+    while len(ramp.elements) > 1:
+        ramp.elements.remove(ramp.elements[-1])
+    ramp.elements[0].position = samples[0][0]
+    ramp.elements[0].color = (*samples[0][1], 1.0)
+    for pos, rgb in samples[1:]:
+        ramp.elements.new(pos).color = (*rgb, 1.0)
+
+
+def update_gradient_map_preview(props, layer_id, settings):
+    """Refill the preview's ramp for a gradient map layer in place, without rebuilding the tree.
+
+    settings in psd_engine._gradient_map_settings' format. Returns whether the layer had a ramp.
+    """
+    if not settings or not settings.get("stops"):
+        return False
+    ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
+    if ng is None:
+        return False
+    found = False
+    for node in ng.nodes:
+        if node.type == 'VALTORGB' and node.get("bpsd_layer_id") == layer_id:
+            fill_gradient_ramp(node.color_ramp, settings)
+            found = True
+    return found
+
+
 # ---------------------------------------------------------------------------
 # PSD tree
 # ---------------------------------------------------------------------------
+
+def is_selected_mask(props, index):
+    return props.active_is_mask and props.active_layer_index == index
+
+
+def ensure_selected_mask_node(props, image):
+    """Put the selected mask's texture in the PSD graph if it's missing (an untouched blank mask is left out,
+    see _PSDBuilder.mask). Material-mode painting can only target images the graph uses. True if rebuilt."""
+    ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
+    if ng is None or not props.active_is_mask:
+        return False
+    if any(n.type == 'TEX_IMAGE' and n.image == image for n in ng.nodes):
+        return False
+    index = props.active_layer_index
+    if not (0 <= index < len(props.layer_list)):
+        return False
+    item = props.layer_list[index]
+    if not (item.has_mask and item.mask_enabled):
+        return False
+    build_psd_tree(ng, props)
+    return True
+
 
 def get_interpolation_mode(props):
     return 'Closest' if props.use_closest_interpolation else 'Linear'
@@ -976,8 +1030,9 @@ class _PSDBuilder:
             return None
         # An untouched mask is all white. Sampling it would only use up one of
         # EEVEE's few texture slots, and Photoshop gives every new adjustment
-        # layer one. Unsaved paint on it still shows.
-        if item.mask_blank and not img.is_dirty:
+        # layer one. Unsaved paint on it still shows, and so does the selected
+        # mask: a texture only becomes a paint slot while it's in the graph.
+        if item.mask_blank and not img.is_dirty and not is_selected_mask(self.props, index):
             return None
         label = "Group Mask" if item.layer_type == 'GROUP' else "Layer Mask"
         return self.texture(img, label, y - 300, frame, item, uv, True).outputs['Color']
@@ -1054,16 +1109,7 @@ class _PSDBuilder:
         # The ramp holds linear colours so it displays right in the editor
         node = self.new('ShaderNodeValToRGB', self.x, y, frame, item, "Gradient Map")
         node.width = 240
-        ramp = node.color_ramp
-        ramp.color_mode = 'RGB'
-        ramp.interpolation = 'LINEAR'
-        samples = gradient_samples(settings)
-        while len(ramp.elements) > 1:
-            ramp.elements.remove(ramp.elements[-1])
-        ramp.elements[0].position = samples[0][0]
-        ramp.elements[0].color = (*samples[0][1], 1.0)
-        for pos, rgb in samples[1:]:
-            ramp.elements.new(pos).color = (*rgb, 1.0)
+        fill_gradient_ramp(node.color_ramp, settings)
         self.links.new(lum.outputs['Value'], node.inputs['Fac'])
         self.x += self.COLUMN + 60
         return self.encode(node.outputs['Color'], y, frame, item)
@@ -1299,6 +1345,7 @@ def build_psd_tree(ng, props):
             psd_tex = nodes.new('ShaderNodeTexImage')
             psd_tex.image = main_img
             psd_tex.label = "PSD Preview"
+            psd_tex.interpolation = get_interpolation_mode(props)
             psd_tex.location = (end_x - 100, 300)
             psd_tex["bpsd_psd_preview"] = True
 
@@ -1341,7 +1388,7 @@ def build_psd_tree(ng, props):
 class BPSD_OT_create_psd_nodes(bpy.types.Operator):
     bl_idname = "bpsd.create_psd_nodes"
     bl_label = "Create PSD Node Network"
-    bl_description = "Generate a full node network for the current PSD stack"
+    bl_description = "Create or update the PSD node group and add it to the active material"
     bl_options = {'REGISTER', 'UNDO'}
 
     # Off for rebuilds Blender triggers itself (incoming syncs, UV overrides).
@@ -1363,72 +1410,90 @@ class BPSD_OT_create_psd_nodes(bpy.types.Operator):
         ng = bpy.data.node_groups.get(group_name)
 
         obj = context.active_object
-        has_active_material = (obj and obj.active_material) and self.wire_material
-
-        if not ng and not has_active_material:
-            self.report({'ERROR'}, "No active object/material to create the node group in.")
-            return {'CANCELLED'}
+        mat = obj.active_material if (obj and self.wire_material) else None
 
         if not ng:
+            if not self.wire_material:
+                # A rebuild Blender triggered itself; there is nothing to rebuild yet
+                return {'CANCELLED'}
             ng = bpy.data.node_groups.new(name=group_name, type='ShaderNodeTree')
 
         build_psd_tree(ng, props)
 
-        if has_active_material:
-            mat = obj.active_material
-            if not mat.use_nodes: mat.use_nodes = True
+        if mat is None:
+            self.report({'INFO'}, "Updated the PSD node group (no active material to add it to)" if self.wire_material
+                        else "Updated the PSD node group")
+            return {'FINISHED'}
 
-            root_node = None
-            for n in mat.node_tree.nodes:
-                if n.type == 'GROUP' and n.node_tree == ng:
-                    root_node = n
-                    break
+        if not mat.use_nodes:
+            mat.use_nodes = True
+        tree = mat.node_tree
+        # Wiring the output only in a blank graph: in a graph of the user's own, a new Material Output or
+        # relinked Surface breaks whatever they had built
+        blank = is_blank_material_graph(tree, ng)
 
-            if not root_node:
-                root_node = mat.node_tree.nodes.new('ShaderNodeGroup')
-                root_node.node_tree = ng
-                root_node.location = (0, 300)
+        root_node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree == ng), None)
+        added = root_node is None
+        if added:
+            root_node = tree.nodes.new('ShaderNodeGroup')
+            root_node.node_tree = ng
+            root_node.location = _free_location(tree, root_node) if not blank else (0, 300)
+            root_node.width = 200
 
-            root_node.label = "PSD Output"
-            root_node.select = True
-            mat.node_tree.nodes.active = root_node
+        root_node.label = "PSD Output"
+        for n in tree.nodes:
+            n.select = False
+        root_node.select = True
+        tree.nodes.active = root_node
 
-            uv_node = None
-            for n in mat.node_tree.nodes:
-                if n.type == 'UVMAP' and n.get("bpsd_uv_input"):
-                    uv_node = n
-                    break
-
+        # The group's textures read its UV input, which samples nothing when left unlinked. Our own UV node,
+        # linked only to the group, touches nothing else.
+        uv_socket = root_node.inputs.get('UV')
+        if uv_socket is not None and not uv_socket.is_linked:
+            uv_node = next((n for n in tree.nodes if n.type == 'UVMAP' and n.get("bpsd_uv_input")), None)
             if not uv_node:
-                uv_node = mat.node_tree.nodes.new('ShaderNodeUVMap')
+                uv_node = tree.nodes.new('ShaderNodeUVMap')
                 uv_node["bpsd_uv_input"] = True
                 uv_node.location = (root_node.location.x - 300, root_node.location.y - 200)
+            tree.links.new(uv_node.outputs['UV'], uv_socket)
 
-            if root_node.inputs.get('UV'):
-                existing_link = None
-                for link in mat.node_tree.links:
-                    if link.to_socket == root_node.inputs['UV']:
-                        existing_link = link
-                        break
-
-                if not existing_link:
-                    mat.node_tree.links.new(uv_node.outputs['UV'], root_node.inputs['UV'])
-
-            mat_output = None
-            for n in mat.node_tree.nodes:
-                if n.type == 'OUTPUT_MATERIAL' and n.get("bpsd_managed"):
-                    mat_output = n
-                    break
-
-            if not mat_output:
-                mat_output = mat.node_tree.nodes.new('ShaderNodeOutputMaterial')
+        if blank:
+            outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
+            mat_output = next((n for n in outputs if n.is_active_output), outputs[0] if outputs else None)
+            if mat_output is None:
+                mat_output = tree.nodes.new('ShaderNodeOutputMaterial')
                 mat_output["bpsd_managed"] = True
                 mat_output.location = (root_node.location.x + 300, root_node.location.y - 100)
-
-            mat.node_tree.links.new(root_node.outputs['Out Shader'], mat_output.inputs['Surface'])
-
-        self.report({'INFO'}, "Created/Updated PSD Node Network")
+            tree.links.new(root_node.outputs['Out Shader'], mat_output.inputs['Surface'])
+            self.report({'INFO'}, "Created/Updated PSD Node Network")
+        elif added:
+            self.report({'INFO'}, "Added the PSD Output node, not connected: the material already has other nodes")
+        else:
+            self.report({'INFO'}, "Updated the PSD node group")
         return {'FINISHED'}
+
+
+def is_blank_material_graph(tree, ng):
+    """Nothing in the material but Material Outputs and BPSD's own nodes (the PSD group, its UV node)."""
+    for n in tree.nodes:
+        if n.type == 'OUTPUT_MATERIAL':
+            continue
+        if n.type == 'GROUP' and n.node_tree == ng:
+            continue
+        if n.type == 'UVMAP' and n.get("bpsd_uv_input"):
+            continue
+        return False
+    return True
+
+
+def _free_location(tree, new_node):
+    """Left of everything else in the graph, so a new node covers nothing."""
+    others = [n for n in tree.nodes if n != new_node and n.parent is None]
+    if not others:
+        return (0, 300)
+    left = min(n.location.x for n in others)
+    top = max(n.location.y for n in others)
+    return (left - 450, top)
 
 
 def _debug_tree(context):
@@ -1441,7 +1506,7 @@ def _debug_tree(context):
 class BPSD_OT_create_layer_node(bpy.types.Operator):
     bl_idname = "bpsd.create_layer_node"
     bl_label = "Add Layer Node"
-    bl_description = "Creates a node setup for this layer"
+    bl_description = "Add a node setup for this layer"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -1500,7 +1565,7 @@ class BPSD_OT_create_group_nodes(bpy.types.Operator):
 class BPSD_OT_update_psd_nodes(bpy.types.Operator):
     bl_idname = "bpsd.update_psd_nodes"
     bl_label = "Update Node Values"
-    bl_description = "Update opacity, visibility and blend modes without regenerating the graph"
+    bl_description = "Update opacity, visibility and blend modes in the node group without rebuilding it"
 
     def execute(self, context):
         props = context.scene.bpsd_props

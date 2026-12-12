@@ -17,12 +17,12 @@ class BPSD_OT_qb_brush_blend(bpy.types.Operator):
             mode_key = properties.blend_mode
             return f"Set blend mode to {mode_key}"
 
-        return "Change the brush blending mode"
+        return "Set the brush blend mode"
 
 class BPSD_OT_qb_brush_falloff(bpy.types.Operator):
     bl_idname = "bpsd.qb_brush_falloff"
     bl_label = ""
-    bl_description = "Set falloff for brush"
+    bl_description = "Set the brush falloff"
 
     falloff_mode: bpy.props.StringProperty() # type: ignore
 
@@ -46,7 +46,7 @@ class BPSD_OT_qb_brush_falloff(bpy.types.Operator):
 class BPSD_OT_qb_brush_set(bpy.types.Operator):
     bl_idname = "bpsd.qb_brush_set"
     bl_label = ""
-    bl_description = "Set brush settings"
+    bl_description = "Set the brush blend mode and falloff for painting or erasing"
 
     brush_mode: bpy.props.StringProperty() # type: ignore
 
@@ -66,7 +66,7 @@ class BPSD_OT_qb_brush_set(bpy.types.Operator):
 class BPSD_OT_toggle_frequent(bpy.types.Operator):
     bl_idname = "bpsd.toggle_frequent"
     bl_label = "Toggle Frequent"
-    bl_description = "Add or remove current brush from frequent category"
+    bl_description = "Add or remove the brush's blend mode from the frequent list"
 
     def execute(self, context):
         brush = context.tool_settings.image_paint.brush

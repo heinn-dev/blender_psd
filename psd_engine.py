@@ -4,6 +4,8 @@ import zlib
 import numpy as np
 import photoshopapi as psapi
 
+from . import layer_xmp
+
 # Returned in place of pixels when a layer's source data still matches the
 # digest the caller already has, so it can skip the upload and the repack.
 UNCHANGED = object()
@@ -58,9 +60,95 @@ def _gradient_map_settings(layer):
     return {
         "method": str(layer.method).rpartition('.')[2],
         "reversed": bool(layer.reversed),
+        "dithered": bool(layer.dithered),
         "smoothness": layer.smoothness,
         "stops": stops,
     }
+
+
+GRADIENT_METHODS = ("classic", "perceptual", "linear", "smooth")
+# Photoshop keeps the first 100 colour stops of a gradient and warns about the rest when opening the file
+MAX_GRADIENT_STOPS = 100
+
+# Photoshop's default gradient map, black to white
+DEFAULT_GRADIENT_MAP = {
+    "method": "classic",
+    "reversed": False,
+    "dithered": False,
+    "smoothness": 1.0,
+    "stops": [[0.0, 0.5, 0.0, 0.0, 0.0], [1.0, 0.5, 1.0, 1.0, 1.0]],
+}
+
+
+def write_gradient_map(layer, settings):
+    """Apply settings in _gradient_map_settings' format to a GradientMapLayer.
+
+    Only "stops" is required, other keys left out keep the layer's value. Transparency stops and the gradient's
+    name are left alone. Raises ValueError for anything Photoshop can't take, before changing the layer.
+    """
+    method = settings.get("method")
+    if method is not None and method not in GRADIENT_METHODS:
+        raise ValueError(f"Unknown gradient method '{method}', expected one of {GRADIENT_METHODS}")
+    stops = settings.get("stops") or []
+    if len(stops) < 2:
+        raise ValueError(f"A gradient map needs at least 2 color stops, got {len(stops)}")
+    if len(stops) > MAX_GRADIENT_STOPS:
+        raise ValueError(f"Photoshop allows at most {MAX_GRADIENT_STOPS} color stops in a gradient, got {len(stops)}")
+
+    def to_u16(c):
+        return int(round(min(max(float(c), 0.0), 1.0) * 65535))
+
+    color_stops = []
+    for stop in stops:
+        if len(stop) != 5:
+            raise ValueError(f"Expected a stop as [location, midpoint, r, g, b], got {stop}")
+        location, midpoint, r, g, b = stop
+        color_stops.append(psapi.GradientColorStop(float(location), (to_u16(r), to_u16(g), to_u16(b)), float(midpoint), 0))
+
+    layer.color_stops = color_stops
+    if method is not None:
+        layer.method = getattr(psapi.enum.GradientMethod, method)
+    if "reversed" in settings:
+        layer.reversed = bool(settings["reversed"])
+    if "dithered" in settings:
+        layer.dithered = bool(settings["dithered"])
+    if "smoothness" in settings:
+        layer.smoothness = float(settings["smoothness"])
+
+
+def _iter_layers(layers):
+    for layer in layers:
+        yield layer
+        if hasattr(layer, "layers"):
+            yield from _iter_layers(layer.layers)
+
+
+def add_gradient_map(psd_path, settings=None, layer_name="Gradient Map", above_layer_id=0, above_layer_path=""):
+    """Create a gradient map layer and write the PSD. Returns the new layer's id, unique in the file.
+
+    The layer goes directly above the given layer (by id, else index path), in its group, or at the top of the
+    file when none is given.
+    """
+    layered_file = psapi.LayeredFile.read(psd_path)
+    bits = type(layered_file).__name__.rpartition("_")[2]          # "LayeredFile_8bit" -> "8bit"
+    layer_class = getattr(psapi, f"GradientMapLayer_{bits}")
+
+    # Construct with a valid default, then apply the settings the same way edits are
+    default_stops = [psapi.GradientColorStop(0.0, (0, 0, 0)), psapi.GradientColorStop(1.0, (65535, 65535, 65535))]
+    layer = layer_class(default_stops, layer_name=layer_name)
+    write_gradient_map(layer, settings or DEFAULT_GRADIENT_MAP)
+
+    layer.layer_id = max((l.layer_id for l in _iter_layers(layered_file.layers)), default=0) + 1
+
+    reference = get_layer(layered_file, above_layer_id, above_layer_path) if (above_layer_id or above_layer_path) else None
+    if reference is not None:
+        layered_file.insert_layer_above(layer, reference)
+    else:
+        layered_file.insert_layer(layer, 0)
+
+    new_id = layer.layer_id
+    _write_psd(layered_file, psd_path)
+    return new_id
 
 
 def _adjustment_info(layer):
@@ -73,6 +161,26 @@ def _adjustment_info(layer):
     if isinstance(layer, _GRADIENT_MAP_LAYERS):
         return kind, _gradient_map_settings(layer)
     return kind, None
+
+
+def _gradient_curve(layer):
+    """The bezier curve kept in a gradient map layer's XMP ({"curve", "fitted"}, see layer_xmp), or None."""
+    try:
+        return layer_xmp.read_gradient_curve(layer.xmp_metadata)
+    except Exception as e:      # an older photoshopapi without xmp_metadata, or a block it can't decode
+        print(f"BPSD: Could not read the XMP of '{layer.name}': {e}")
+        return None
+
+
+def write_gradient_curve(layer, curve):
+    """Keep a gradient curve ({"curve", "fitted"}) in the layer's XMP. A packet that can't be merged is left
+    alone with a warning: the gradient itself still saves, the curve stays in the .blend."""
+    try:
+        layer.xmp_metadata = layer_xmp.write_gradient_curve(layer.xmp_metadata, curve.get("curve"), curve.get("fitted"))
+        return True
+    except Exception as e:
+        print(f"BPSD: Could not keep the gradient curve in the XMP of '{layer.name}': {e}")
+        return False
 
 
 def _mask_is_blank(layer):
@@ -100,6 +208,7 @@ def read_file(path):
 
             is_group = False
             adjustment_type, adjustment_data = "", None
+            gradient_curve = None
 
             match layer:
                 case psapi.GroupLayer_8bit():
@@ -108,6 +217,8 @@ def read_file(path):
                 case psapi.AdjustmentLayer_8bit():
                     layer_type = "ADJUSTMENT"
                     adjustment_type, adjustment_data = _adjustment_info(layer)
+                    if isinstance(layer, _GRADIENT_MAP_LAYERS):
+                        gradient_curve = _gradient_curve(layer)
                 case psapi.SmartObjectLayer_8bit():
                     layer_type = "SMART"
                 case psapi.Layer_8bit():
@@ -138,6 +249,7 @@ def read_file(path):
                 "opacity": layer.opacity,
                 "adjustment_type": adjustment_type,
                 "adjustment_data": adjustment_data,
+                "gradient_curve": gradient_curve,
                 "children": []
             }
 
@@ -475,11 +587,22 @@ def _write_color_channels(layer, pixels, canvas_w, canvas_h):
         print(f"BPSD Write Union Error: {e}")
         return False
 
-def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None):
+def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None):
     layer = get_layer(layered_file, layer_id, layer_path)
     if not layer:
         print(f"Can't save {layer_path} (ID: {layer_id}) ?")
         return False
+
+    if gradient is not None:
+        # Raised, not returned, so write_all_layers abandons the whole batch and the edit stays unsaved
+        if not isinstance(layer, _GRADIENT_MAP_LAYERS):
+            raise ValueError(f"Can't write a gradient to '{layer.name}', it is not a gradient map layer")
+        try:
+            write_gradient_map(layer, gradient)
+        except Exception as e:
+            raise ValueError(f"Could not write the gradient of '{layer.name}': {e}") from e
+        if gradient_curve:
+            write_gradient_curve(layer, gradient_curve)
 
     if blend_mode:
         # euuoghghghh
@@ -569,7 +692,9 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
             if write_to_layered_file(layered_file, data['layer_path'], pix,
                                    w, h, data['is_mask'], data.get('layer_id', 0),
                                    blend_mode=data.get('blend_mode'),
-                                   opacity=data.get('opacity')):
+                                   opacity=data.get('opacity'),
+                                   gradient=data.get('gradient'),
+                                   gradient_curve=data.get('gradient_curve')):
                 count += 1
 
         if count > 0:

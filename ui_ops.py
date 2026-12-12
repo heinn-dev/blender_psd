@@ -1,6 +1,8 @@
 import sys
 import bpy
 import os
+import re
+import json
 import numpy as np
 import photoshopapi as psapi
 from . import psd_engine
@@ -516,7 +518,7 @@ def launch_status_alert(target_psd_path):
 class BPSD_OT_select_layer(bpy.types.Operator):
     bl_idname = "bpsd.select_layer"
     bl_label = "Select Layer"
-    bl_description = "Select layer and show it in the Image Editor"
+    bl_description = "Select the layer and show it in the Image Editor"
     bl_options = {'INTERNAL'}
 
     index: bpy.props.IntProperty() # type: ignore
@@ -558,13 +560,21 @@ class BPSD_OT_select_layer(bpy.types.Operator):
                     layer_id=self.layer_id
                 )
 
+        if self.is_mask:
+            # A blank mask isn't in the graph, so it couldn't become the paint target
+            mask_img = find_loaded_image(props.active_psd_path, self.index, True, self.layer_id)
+            if mask_img:
+                from . import node_ops
+                if node_ops.ensure_selected_mask_node(props, mask_img):
+                    focus_image_editor(context, mask_img)
+
         return {'FINISHED'}
 
 # make it so reloading something other than a normal layer just changes properties or whatever
 class BPSD_OT_load_layer(bpy.types.Operator):
     bl_idname = "bpsd.load_layer"
     bl_label = "Load Layer"
-    bl_description = "Load this PSD layer from disk"
+    bl_description = "Reload this layer from the PSD file"
     # Not undoable: see commit_external_pixels.
     bl_options = {'REGISTER'}
 
@@ -625,6 +635,15 @@ class BPSD_OT_load_layer(bpy.types.Operator):
         focus_image_editor(context, img)
         self.report({'INFO'}, f"Loaded: {img_name}")
         return {'FINISHED'}
+
+
+_ROUTINE_STATUS = re.compile(r"^(Syncing to Photoshop\.\.\.|Synced \d+ layer\(s\) to Photoshop in [\d.]+s\.|"
+                             r"Saved to disk\.|Saved & Refreshed Photoshop\.)$")
+
+
+def sync_status_is_notable(msg):
+    """Whether a sync status is worth showing in the panel: not a plain success or progress message."""
+    return bool(msg) and not _ROUTINE_STATUS.match(msg)
 
 
 def _set_sync_status(scene, msg):
@@ -714,15 +733,33 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
                 (item.layer_id == 0 and item.path in saved_paths):
             item.is_property_dirty = False
             item.is_bpsd_dirty = False
+            item.is_gradient_dirty = False
         elif (item.layer_id, item.path) in prop_keys:
             item.is_property_dirty = False
+            item.is_gradient_dirty = False
 
 
-def perform_save_images(context, psd_path, images, property_items=None, force=False):
+def perform_save_images(context, psd_path, images, property_items=None, force=False, allow_push=True):
     props = context.scene.bpsd_props
 
     updates = []
     valid_images = []
+
+    def pending_gradient(item):
+        # Only gradients edited in Blender are rewritten, others keep Photoshop's data
+        if item is None or not item.is_gradient_dirty:
+            return None
+        return item.get_gradient()
+
+    def pending_curve(item):
+        # The editor's curve goes into the layer's XMP along with the gradient it was fitted to
+        if item is None or not item.is_gradient_dirty or item.layer_id <= 0:
+            return None
+        from . import gradient_editor
+        record = gradient_editor.find_record(props, psd_path, item.layer_id)
+        if record is None or not record.data:
+            return None
+        return {'curve': record.data, 'fitted': record.fitted}
 
     # Process Dirty Images
     for img in images:
@@ -771,7 +808,9 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
             'layer_id': layer_id,
             'blend_mode': b_mode,
             'opacity': opac,
-            'name': item.name if item else layer_path
+            'name': item.name if item else layer_path,
+            'gradient': pending_gradient(item),
+            'gradient_curve': pending_curve(item),
         })
         valid_images.append(img)
     
@@ -793,7 +832,9 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 'is_mask': False,
                 'layer_id': item.layer_id,
                 'blend_mode': item.blend_mode,
-                'opacity': item.opacity
+                'opacity': item.opacity,
+                'gradient': pending_gradient(item),
+                'gradient_curve': pending_curve(item),
             })
             valid_prop_items.append(item)
 
@@ -832,7 +873,8 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
     # Photoshop save. Pixels, masks, blend mode and opacity all go this way;
     # property-only updates ride along as specs with no image.
     can_push = (
-        props.use_ps_direct_sync
+        allow_push
+        and props.use_ps_direct_sync
         and props.auto_refresh_ps
         and ps_bridge.is_available()
     )
@@ -862,6 +904,13 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
 
                     # Text and smart-object layers are deliberately left alone;
                     # say so, or they look like they saved when they did not.
+                    # Things Photoshop did differently from what was asked, e.g. a gradient
+                    # method this version doesn't have
+                    notes = result.get('notes', [])
+                    if notes:
+                        msg += " " + "; ".join(notes) + "."
+                        print(f"BPSD: Photoshop notes: {notes}")
+
                     skipped = result.get('skipped', [])
                     if skipped:
                         msg += f" Skipped {len(skipped)}: {', '.join(skipped)}"
@@ -928,7 +977,7 @@ def _fallback_status(reason, msg):
 class BPSD_OT_save_layer(bpy.types.Operator):
     bl_idname = "bpsd.save_layer"
     bl_label = "Save Layer"
-    bl_description = "Write to PSD"
+    bl_description = "Save this layer to the PSD"
     bl_options = {'REGISTER'}
 
     layer_path: bpy.props.StringProperty() # type: ignore
@@ -991,9 +1040,11 @@ class BPSD_OT_save_layer(bpy.types.Operator):
 class BPSD_OT_save_all_layers(bpy.types.Operator):
     bl_idname = "bpsd.save_all_layers"
     bl_label = "Save All Modified"
-    bl_description = "Save all managed textures that have unsaved changes to the PSD (Shift-click to force save all)"
+    bl_description = "Save all changed layers to the PSD. Shift-click: save every loaded layer"
 
     force: bpy.props.BoolProperty(default=False) # type: ignore
+    # Off when the caller needs the PSD written before it continues: the direct push finishes later, from a timer
+    direct_sync: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'}) # type: ignore
 
     def invoke(self, context, event):
         self.force = event.shift
@@ -1057,7 +1108,8 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
         self.report({'INFO'}, f"{action} {count_str}...")
 
         status, msg = perform_save_images(context, active_psd, images_to_save,
-                                          property_items=dirty_props, force=self.force)
+                                          property_items=dirty_props, force=self.force,
+                                          allow_push=self.direct_sync)
 
         if 'CANCELLED' in status:
             self.report({'ERROR'}, msg)
@@ -1069,10 +1121,88 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
             self.report({'INFO'}, msg)
             return {'FINISHED'}
 
+def has_unsaved_changes(props):
+    if any(item.is_property_dirty or item.is_bpsd_dirty for item in props.layer_list):
+        return True
+    return any(img.is_dirty for img in bpy.data.images
+               if img.get("bpsd_managed") and not img.get("bpsd_is_temp")
+               and img.get("psd_path") == props.active_psd_path)
+
+
+class BPSD_OT_add_gradient_map(bpy.types.Operator):
+    bl_idname = "bpsd.add_gradient_map"
+    bl_label = "Add Gradient Map"
+    bl_description = "Add a gradient map layer to the PSD above the active layer (at the top if none is active)"
+    bl_options = {'REGISTER'}
+
+    layer_name: bpy.props.StringProperty(name="Name", default="Gradient Map") # type: ignore
+    # Optional settings in psd_engine._gradient_map_settings' format, black to white if empty
+    gradient_json: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'}) # type: ignore
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.bpsd_props
+        return bool(props.active_psd_path) and os.path.exists(props.active_psd_path)
+
+    def execute(self, context):
+        props = context.scene.bpsd_props
+        psd_path = props.active_psd_path
+
+        try:
+            settings = json.loads(self.gradient_json) if self.gradient_json else None
+        except ValueError as e:
+            self.report({'ERROR'}, f"Invalid gradient JSON: {e}")
+            return {'CANCELLED'}
+
+        # A direct sync still running would have Photoshop save over the layer we add
+        if ps_bridge.job_in_flight():
+            self.report({'WARNING'}, "A sync to Photoshop is still running, try again in a moment.")
+            return {'CANCELLED'}
+
+        # Adding rewrites the PSD and the reconnect reloads layers from it, so pending edits are saved first,
+        # without the direct push: that one finishes later, after our write
+        if has_unsaved_changes(props):
+            bpy.ops.bpsd.save_all_layers('EXEC_DEFAULT', direct_sync=False)
+            if has_unsaved_changes(props):
+                self.report({'ERROR'}, "Could not save pending changes, gradient map not added.")
+                return {'CANCELLED'}
+
+        above_id, above_path = 0, ""
+        if 0 <= props.active_layer_index < len(props.layer_list):
+            active = props.layer_list[props.active_layer_index]
+            above_id, above_path = active.layer_id, active.path
+
+        try:
+            new_id = psd_engine.add_gradient_map(psd_path, settings, self.layer_name, above_id, above_path)
+        except Exception as e:
+            self.report({'ERROR'}, f"Could not add the gradient map: {e}")
+            return {'CANCELLED'}
+
+        refreshed = False
+        if props.auto_refresh_ps and not is_photoshop_file_unsaved(psd_path):
+            run_photoshop_refresh(psd_path)
+            refreshed = True
+
+        # Rebuild the layer list from the file and select the new layer
+        bpy.ops.bpsd.connect_psd('EXEC_DEFAULT')
+        for i, item in enumerate(props.layer_list):
+            if item.layer_id == new_id:
+                props.active_layer_index = i
+                props.active_layer_path = item.path
+                props.active_is_mask = False
+                break
+
+        if props.auto_refresh_ps and not refreshed:
+            self.report({'WARNING'}, f"Added '{self.layer_name}', but Photoshop has unsaved changes and wasn't refreshed.")
+        else:
+            self.report({'INFO'}, f"Added '{self.layer_name}'.")
+        return {'FINISHED'}
+
+
 class BPSD_OT_clean_orphans(bpy.types.Operator):
     bl_idname = "bpsd.clean_orphans"
     bl_label = "Clean Unused Layers"
-    bl_description = "Delete Blender images from the current PSD that no longer exist in the layer list"
+    bl_description = "Delete the images of layers that are no longer in the PSD"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -1124,7 +1254,7 @@ class BPSD_OT_clean_orphans(bpy.types.Operator):
 class BPSD_OT_reload_all(bpy.types.Operator):
     bl_idname = "bpsd.reload_all"
     bl_label = "Reload Loaded Layers"
-    bl_description = "Force re-read all currently loaded textures from the PSD"
+    bl_description = "Reload all loaded layers from the PSD file"
 
     def execute(self, context):
         props = context.scene.bpsd_props
@@ -1239,7 +1369,7 @@ class BPSD_OT_reload_all(bpy.types.Operator):
 class BPSD_OT_toggle_visibility(bpy.types.Operator):
     bl_idname = "bpsd.toggle_visibility"
     bl_label = "Toggle Visibility"
-    bl_description = "Override visibility (Click to toggle HIDE/SHOW, Shift-Click to reset to PSD)"
+    bl_description = "Show or hide the layer in Blender. Shift-click: use the PSD's visibility"
 
     index: bpy.props.IntProperty() # type: ignore
 
@@ -1273,7 +1403,7 @@ class BPSD_OT_toggle_visibility(bpy.types.Operator):
 class BPSD_OT_load_all_layers(bpy.types.Operator):
     bl_idname = "bpsd.load_all_layers"
     bl_label = "Load All Layers"
-    bl_description = "Load textures for all layers in the list"
+    bl_description = "Load the images of all layers"
     bl_options = {'REGISTER'}
 
     def execute(self, context):
@@ -1485,7 +1615,7 @@ class BPSD_OT_rename_layer(bpy.types.Operator):
 class BPSD_OT_toggle_layer_visibility_psd(bpy.types.Operator):
     bl_idname = "bpsd.toggle_layer_visibility_psd"
     bl_label = "Toggle Layer Visibility in PSD"
-    bl_description = "Toggle layer visibility and save to PSD file"
+    bl_description = "Toggle the layer's visibility in the PSD file"
 
     layer_id: bpy.props.IntProperty() # type: ignore
 
