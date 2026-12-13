@@ -5,6 +5,8 @@ from . import ps_bridge
 from . import node_ops
 from . import paint_mask_ops
 from . import gradient_editor
+from . import layer_effects
+from . import fx_preview
 
 _ADJUSTMENT_ICONS = {
     'hue_saturation': 'MOD_HUE_SATURATION',
@@ -161,6 +163,8 @@ def draw_layer_panel(layout, props, item):
         box = col.box()
         box.prop(item, "posterize_levels", slider=True)
 
+    draw_layer_effects(col, item)
+
     paint_mask_ops.draw_paint_mask(col, bpy.context, props)
 
     # A channel edit in progress must stay finishable with the tools collapsed.
@@ -186,6 +190,46 @@ class BPSD_MT_add_adjustment(bpy.types.Menu):
         layout = self.layout
         layout.operator("bpsd.add_gradient_map", text="Gradient Map", icon=_ADJUSTMENT_ICONS['gradient_map'])
         layout.operator("bpsd.add_posterize", text="Posterize", icon=_ADJUSTMENT_ICONS['posterize'])
+
+
+def draw_layer_effects(col, item):
+    """Read-only summary of the layer style and fill, as Photoshop has them."""
+    effects = item.get_effects()
+    if not effects and item.fill_opacity >= 0.999:
+        return
+    box = col.box()
+    sub = box.column(align=True)
+    sub.scale_y = 0.8
+    if item.fill_opacity < 0.999:
+        sub.label(text=f"Fill: {round(item.fill_opacity * 100)}%", icon='MOD_OPACITY')
+    if effects:
+        hidden = not effects.get("visible", True)
+        sub.label(text="Layer Style (hidden in Photoshop)" if hidden else "Layer Style", icon='SHADERFX')
+        drawn = fx_preview.drawn_effect_dicts(bpy.context.scene.bpsd_props, item)
+        for effect in effects.get("effects", []):
+            row = sub.row()
+            row.active = not hidden
+            text = layer_effects.summary(effect)
+            if effect in drawn:
+                missing = _missing_in_preview(effect)
+                if missing:
+                    text += f" (no {' / '.join(missing)} in preview)"
+                row.label(text=text, icon='CHECKMARK')
+            else:
+                row.label(text=text + ("" if hidden else " (not in preview)"))
+        if drawn:
+            sub.prop(bpy.context.scene.bpsd_props, "bevel_live")
+
+
+def _missing_in_preview(effect):
+    """Names of the parts of a drawn effect's settings that the preview leaves out."""
+    effect = layer_effects.named(effect)
+    if effect.get("kind") == "bevel_emboss":
+        return [name for name, key in (("Contour", "contour"), ("Texture", "texture"))
+                if effect.get(key, {}).get("enabled")]
+    if effect.get("kind") == "drop_shadow":
+        return ["Noise"] if effect.get("noise", 0.0) > 0.0 else []
+    return []
 
 
 def draw_gradient_map(col, item):

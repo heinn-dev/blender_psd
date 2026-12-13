@@ -2,7 +2,7 @@ import bisect
 import json
 import math
 import bpy
-from . import ui_ops
+from . import fx_preview, ui_ops
 
 # How the PSD node graph reproduces Photoshop's composite.
 #
@@ -35,13 +35,25 @@ from . import ui_ops
 #     them and are then blended back over it by their blend mode, opacity and
 #     mask. They never add coverage: over transparent pixels they do nothing.
 #     Other adjustment kinds show the sidebar's stand-in colour instead.
+#   - Fill opacity scales a layer's own pixels like opacity, but not its effects.
+#   - Layer effects (fx_preview bakes their maps; see fx_unit). A layer with
+#     Bevel & Emboss or Drop Shadow is composited twice: "inside", the layer
+#     content at fill over the backdrop, then the bevel's inside part; and
+#     "outside", the bare backdrop, then the bevel's outside part. The two are
+#     mixed by the layer's coverage (alpha x mask) and the result faded against
+#     the backdrop by opacity. Drop shadows go under both, except that "Layer
+#     Knocks Out Drop Shadow" (the default) keeps them off the inside: that is
+#     how Photoshop shows a shadow through partly transparent pixels in full
+#     but not through fill. Each effect part is a layer of its own colour, mode
+#     and opacity. Measured against Photoshop: bevels within 2.4/255, shadows
+#     within 1/255.
 #
 # Each blend mode is a shared node group (".BPSD Blend <Mode>"), so changing a
 # layer's mode only swaps the node_tree of one group node.
 
 # Bump when the generated graph changes shape: trees built by an older version
 # are rebuilt instead of patched by the update operator.
-GRAPH_VERSION = 5
+GRAPH_VERSION = 7
 
 # Bump when a shared group's contents change; stale groups are rebuilt in place.
 SHARED_GROUP_VERSION = 1
@@ -110,6 +122,11 @@ def effective_opacity(item):
     if item.layer_type == 'UNKNOWN':
         return 0.0
     return item.opacity if get_effective_visibility(item) else 0.0
+
+
+def fill_opacity(item):
+    """Photoshop's Fill: fades a layer's own pixels but not its effects. Groups have none that matters here."""
+    return 1.0 if item.layer_type == 'GROUP' else item.fill_opacity
 
 
 def get_immediate_children(layer_list, parent_index):
@@ -502,6 +519,27 @@ def pass_through_group():
          ("Factor", 'NodeSocketFloat')],
         [("Color", 'NodeSocketColor'), ("Alpha", 'NodeSocketFloat')],
         _pass_through_body,
+    )
+
+
+def _fx_window_body(g, uv, u0, v0, u1, v1):
+    # 1 inside [u0, u1) x [v0, v1) of the repeating UV tile, else 0: keeps an effect part to its own rectangle
+    # of a page it shares
+    u, v, _ = g.separate(uv)
+    u = g.math('FRACT', u)
+    v = g.math('FRACT', v)
+    inside_u = g.math('MULTIPLY', g.math('GREATER_THAN', u, u0), g.math('LESS_THAN', u, u1))
+    inside_v = g.math('MULTIPLY', g.math('GREATER_THAN', v, v0), g.math('LESS_THAN', v, v1))
+    return (g.math('MULTIPLY', inside_u, inside_v),)
+
+
+def fx_window_group():
+    return _shared_group(
+        ".BPSD FX Window",
+        [("UV", 'NodeSocketVector'), ("Min U", 'NodeSocketFloat'), ("Min V", 'NodeSocketFloat'),
+         ("Max U", 'NodeSocketFloat'), ("Max V", 'NodeSocketFloat')],
+        [("Factor", 'NodeSocketFloat')],
+        _fx_window_body,
     )
 
 
@@ -976,6 +1014,8 @@ class _PSDBuilder:
         # Alpha of the last finished layer, see sequenced_uv()
         self.sequence = None
         self._sequenced = {}
+        # fx_preview.prepare()'s Layout: where each layer's effect maps are
+        self.fx = fx_preview.Layout()
 
     def new(self, node_type, x, y, frame=None, item=None, label=None):
         node = self.nodes.new(node_type)
@@ -1079,10 +1119,12 @@ class _PSDBuilder:
     def encode(self, color, y, frame, item):
         return self.group_node(encode_group(), y, frame, item, "sRGB Encode", Color=color).outputs['Color']
 
-    def opacity(self, shape, y, frame, item):
-        """shape x opacity x visibility; the update operator rewrites input 1."""
-        return self.math('MULTIPLY', shape if shape is not None else 1.0,
-                         effective_opacity(item), y, frame, item, "* Opacity")
+    def opacity(self, shape, y, frame, item, with_fill=True):
+        """shape x opacity x visibility (x fill); the update operator rewrites input 1."""
+        value = effective_opacity(item) * (fill_opacity(item) if with_fill else 1.0)
+        out = self.math('MULTIPLY', shape if shape is not None else 1.0, value, y, frame, item, "* Opacity")
+        out.node["bpsd_with_fill"] = with_fill
+        return out
 
     def layer_pixels(self, index, item, y, frame, uv):
         """(color, alpha) of a non-group layer, colour sRGB-encoded."""
@@ -1273,6 +1315,10 @@ class _PSDBuilder:
             blended["bpsd_blend"] = True
             color = self.mix_color(k, color, blended.outputs['Color'], y + 400, c_frame, clip, "Clip")
 
+        fx = None if adjusts else self.fx.assign.get(fx_preview.layer_key(item))
+        if fx:
+            return self.fx_unit(item, fx, color, shape, backdrop, y, frame, uv)
+
         alpha = self.opacity(shape, y, frame, item)
         if backdrop is None:
             return color, alpha
@@ -1289,6 +1335,102 @@ class _PSDBuilder:
                                Layer=color, **{"Layer Alpha": alpha},
                                Blended=blended.outputs['Color'])
         return comp.outputs['Color'], comp.outputs['Alpha']
+
+    def effect_layer(self, state, amount, part, y, frame, item):
+        """Composite one effect part onto state (color, alpha): a layer of the part's colour, mode and opacity,
+        with amount (a baked map) as coverage."""
+        if part.get("opacity", 0.0) <= 0.0:
+            return state
+        color, alpha = state
+        fx_color = (*part.get("color", (0.0, 0.0, 0.0)), 1.0)
+        k = self.math('MULTIPLY', amount, part["opacity"], y, frame, item, "Effect Opacity")
+        blended = self.group_node(blend_group(part.get("mode", 'NORMAL')), y, frame, item, "Effect Blend",
+                                  Backdrop=color, Layer=fx_color)
+        comp = self.group_node(composite_group(), y, frame, item, "Effect",
+                               Backdrop=color, **{"Backdrop Alpha": alpha},
+                               Layer=fx_color, **{"Layer Alpha": k}, Blended=blended.outputs['Color'])
+        return comp.outputs['Color'], comp.outputs['Alpha']
+
+    def effect_layers(self, state, amounts, effect, y, frame, item):
+        """Composite the bevel's shadow then highlight onto state (color, alpha)."""
+        for amount, part in zip(amounts, (effect["shadow"], effect["highlight"])):
+            state = self.effect_layer(state, amount, part, y, frame, item)
+        return state
+
+    def fx_maps(self, item, fx, y, frame, uv):
+        """{part: map sockets} for the parts in fx ({part: [image name, channels]}), windowed parts multiplied by
+        their window. One texture per page."""
+        uv = self.item_uv(item, y, frame, uv)
+        key = fx_preview.layer_key(item)
+        windows = self.fx.windows.get(key, {})
+        channels, maps = {}, {}
+        for part, (name, chans) in sorted(fx.items()):
+            if name not in channels:
+                tex = self.texture(bpy.data.images.get(name), "Effect Maps", y - 600, frame, item, uv, True)
+                tex[fx_preview.NODE_TAG] = True
+                self.x += self.COLUMN + 60
+                sep = self.new('ShaderNodeSeparateColor', self.x, y - 600, frame, item, "Effect Maps")
+                self.links.new(tex.outputs['Color'], sep.inputs[0])
+                self.x += self.COLUMN
+                channels[name] = dict(zip(fx_preview.CHANNELS, (*sep.outputs, tex.outputs['Alpha'])))
+            socks = [channels[name][c] for c in chans]
+            if part in windows:
+                u0, v0, u1, v1 = windows[part]
+                window = self.group_node(fx_window_group(), y - 800, frame, item, "Effect Window", UV=uv,
+                                         **{"Min U": u0, "Min V": v0, "Max U": u1, "Max V": v1})
+                window[fx_preview.WINDOW_TAG] = f"{key}:{part}"
+                socks = [self.math('MULTIPLY', sock, window.outputs['Factor'], y - 800, frame, item, "Windowed")
+                         for sock in socks]
+            maps[part] = socks
+        return maps
+
+    def fx_unit(self, item, fx, color, shape, backdrop, y, frame, uv):
+        """A layer with previewed effects: see the notes at the top of the file."""
+        bg_color, bg_alpha = backdrop if backdrop is not None else (None, 0.0)
+        maps = self.fx_maps(item, fx, y, frame, uv)
+
+        # Drop shadows, the last one in the list lowest. Outside they all go over the backdrop; inside only
+        # those the layer doesn't knock out.
+        outside = under = (bg_color, bg_alpha)
+        shadows = fx_preview.shadow_settings(self.props, item)
+        for i in reversed(range(len(shadows))):
+            matte = maps.get(f"shadow{i}")
+            if matte is None:
+                continue
+            shadow = shadows[i][0]
+            outside = self.effect_layer(outside, matte[0], shadow, y - 300, frame, item)
+            if not shadow.get("knocks_out", True):
+                under = self.effect_layer(under, matte[0], shadow, y, frame, item)
+
+        fill = self.new('ShaderNodeValue', self.x, y - 200, frame, item, "Fill")
+        fill.outputs[0].default_value = fill_opacity(item)
+        blended = self.group_node(blend_group(unit_blend_mode(item)), y, frame, item,
+                                  "Blend", Backdrop=under[0], Layer=color)
+        blended["bpsd_blend"] = True
+        comp = self.group_node(composite_group(), y, frame, item, "Composite",
+                               Backdrop=under[0], **{"Backdrop Alpha": under[1]},
+                               Layer=color, **{"Layer Alpha": fill.outputs[0]},
+                               Blended=blended.outputs['Color'])
+        inside = (comp.outputs['Color'], comp.outputs['Alpha'])
+
+        bevel = fx_preview.bevel_settings(self.props, item)
+        if bevel is not None and "in" in maps:
+            hi_in, lo_in = maps["in"]
+            inside = self.effect_layers(inside, (lo_in, hi_in), bevel[0], y, frame, item)
+        if bevel is not None and "out" in maps:
+            hi_out, lo_out = maps["out"]
+            outside = self.effect_layers(outside, (lo_out, hi_out), bevel[0], y - 300, frame, item)
+
+        # Inside over the layer's coverage, outside over the rest
+        mixed = self.group_node(pass_through_group(), y, frame, item, "Coverage",
+                                Backdrop=outside[0], **{"Backdrop Alpha": outside[1]},
+                                Group=inside[0], **{"Group Alpha": inside[1]},
+                                Factor=shape if shape is not None else 1.0)
+        fade = self.opacity(None, y, frame, item, with_fill=False)
+        node = self.group_node(pass_through_group(), y, frame, item, "Layer Opacity",
+                               Backdrop=bg_color, **{"Backdrop Alpha": bg_alpha},
+                               Group=mixed.outputs['Color'], **{"Group Alpha": mixed.outputs['Alpha']}, Factor=fade)
+        return node.outputs['Color'], node.outputs['Alpha']
 
     def pass_through(self, index, item, backdrop, y, frame, uv):
         uv = self.item_uv(item, y, frame, uv)
@@ -1337,8 +1479,13 @@ def _ensure_interface(ng):
             item.socket_type = socket_type
 
 
-def build_psd_tree(ng, props):
-    """(Re)generate the composite inside ng. Loads nothing; images must be in place."""
+def build_psd_tree(ng, props, layout=None):
+    """(Re)generate the composite inside ng. Loads nothing; images must be in place.
+
+    layout: fx_preview.prepare()'s result when the caller already has it; otherwise effects are baked here.
+    """
+    if layout is None:
+        layout = fx_preview.prepare(props)
     # Only the nodes: clearing the interface as well deletes the group's
     # sockets, and with them every link from the group node in the material
     # (Out Color -> Base Color etc.). Recreating same-named sockets does not
@@ -1352,6 +1499,7 @@ def build_psd_tree(ng, props):
 
     ng["bpsd_structure_signature"] = props.structure_signature
     ng["bpsd_graph_version"] = GRAPH_VERSION
+    ng[fx_preview.ASSIGN_KEY] = layout.assign_json()
 
     nodes = ng.nodes
     links = ng.links
@@ -1360,6 +1508,7 @@ def build_psd_tree(ng, props):
     input_node.location = (-700, 0)
 
     b = _PSDBuilder(ng, props)
+    b.fx = layout
     b.x = -400
     result = b.stack(-1, None, 0, input_node.outputs['UV'])
 
@@ -1430,6 +1579,8 @@ def build_psd_tree(ng, props):
     links.new(transparent.outputs['BSDF'], mix_shader.inputs[1])
     links.new(emission.outputs['Emission'], mix_shader.inputs[2])
     links.new(mix_shader.outputs['Shader'], output_node.inputs['Out Shader'])
+
+    fx_preview.drop_unused_pages(props, layout)
 
 
 class BPSD_OT_create_psd_nodes(bpy.types.Operator):
@@ -1680,13 +1831,18 @@ class BPSD_OT_update_psd_nodes(bpy.types.Operator):
                     node.outputs[0].default_value = item.adj_vis_alpha
 
             elif node.type == 'MATH' and node.label == "* Opacity":
-                eff_opacity = effective_opacity(item)
+                eff_opacity = effective_opacity(item) * (fill_opacity(item) if node.get("bpsd_with_fill", True) else 1.0)
                 if node.inputs[1].default_value != eff_opacity:
                     node.inputs[1].default_value = eff_opacity
+
+            elif node.type == 'VALUE' and node.label == "Fill":
+                if node.outputs[0].default_value != fill_opacity(item):
+                    node.outputs[0].default_value = fill_opacity(item)
 
             elif node.type == 'GROUP' and node.get("bpsd_blend"):
                 tree = blend_group(unit_blend_mode(item))
                 if node.node_tree != tree:
                     node.node_tree = tree
 
+        fx_preview.refresh_effects(props, ng)
         return {'FINISHED'}

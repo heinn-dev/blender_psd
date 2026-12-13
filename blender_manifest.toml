@@ -13,8 +13,8 @@ type = "add-on"
 platforms = ["windows-x64"]
 # Blender installs only the wheel matching its own Python: cp311 for 4.2-5.0, cp313 for 5.1+.
 wheels = [
-    "wheels/photoshopapi-0.9.4-cp311-cp311-win_amd64.whl",
-    "wheels/photoshopapi-0.9.4-cp313-cp313-win_amd64.whl",
+    "wheels/photoshopapi-0.9.5-cp311-cp311-win_amd64.whl",
+    "wheels/photoshopapi-0.9.5-cp313-cp313-win_amd64.whl",
 ]
 
 

@@ -5,6 +5,7 @@ import numpy as np
 import photoshopapi as psapi
 
 from . import layer_xmp
+from . import layer_effects
 
 # Returned in place of pixels when a layer's source data still matches the
 # digest the caller already has, so it can skip the upload and the repack.
@@ -275,6 +276,9 @@ def read_file(path):
                 "layer_id" : layer.layer_id,
                 "blend_mode": str(layer.blend_mode).replace("BlendMode.", "").strip(),
                 "opacity": layer.opacity,
+                # Fill: the layer's own pixels only, effects excluded
+                "fill_opacity": float(getattr(layer, 'fill', 1.0)),
+                "effects": layer_effects.read(layer),
                 "adjustment_type": adjustment_type,
                 "adjustment_data": adjustment_data,
                 "gradient_curve": gradient_curve,

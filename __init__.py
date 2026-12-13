@@ -16,6 +16,8 @@ import bpy
 from bpy.app.handlers import persistent # type: ignore
 
 from . import psd_engine
+from . import layer_effects
+from . import fx_preview
 from . import ps_bridge
 from . import ui_ops
 from . import brush_ops
@@ -77,6 +79,18 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     adjustment_type: bpy.props.StringProperty() # type: ignore
     adjustment_data: bpy.props.StringProperty(update=update_adjustment_data) # type: ignore
     is_adjustment_dirty: bpy.props.BoolProperty(default=False) # type: ignore
+
+    # Read only, from the PSD. Fill applies to the layer's own pixels but not its effects.
+    fill_opacity: bpy.props.FloatProperty(default=1.0, min=0.0, max=1.0) # type: ignore
+    # The layer style as JSON (layer_effects.decode), empty when no effect is switched on
+    effects: bpy.props.StringProperty() # type: ignore
+
+    def get_effects(self):
+        """The layer's effects as layer_effects.decode gives them, None when it has none."""
+        try:
+            return json.loads(self.effects) if self.effects else None
+        except ValueError:
+            return None
 
     def _adjustment_settings(self):
         try:
@@ -350,6 +364,15 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
 
     last_known_mtime_str: bpy.props.StringProperty(default="0.0") # type: ignore
     structure_signature: bpy.props.StringProperty() # type: ignore
+    # The document's global light (Layer Style > Global Light), used by effects with "Use Global Light"
+    global_light_angle: bpy.props.FloatProperty(default=layer_effects.DEFAULT_GLOBAL_ANGLE) # type: ignore
+    global_light_altitude: bpy.props.FloatProperty(default=layer_effects.DEFAULT_GLOBAL_ALTITUDE) # type: ignore
+    bevel_live: bpy.props.BoolProperty(
+        name="Live While Painting",
+        description="Update layer effect previews (bevels, drop shadows) during a stroke, not only when it ends. "
+                    "On large canvases this costs some brush responsiveness (it takes at most a quarter of the time)",
+        default=True
+    ) # type: ignore
 
     ps_is_dirty: bpy.props.BoolProperty(default=False) # type: ignore
     last_known_ps_dirty_state: bpy.props.BoolProperty(
@@ -458,6 +481,7 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
 
         props.psd_width = w
         props.psd_height = h
+        props.global_light_angle, props.global_light_altitude = layer_effects.read_global_light(path)
         props.ps_disk_conflict = False
 
         saved_overrides = {}
@@ -496,7 +520,13 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
                     # The settings shape the generated nodes, so a change in Photoshop rebuilds them
                     part += f":{item.adjustment_type}:{item.adjustment_data}"
 
+                if item.effects:
+                    # Only layers with effects add to it, so trees without any keep their signature
+                    part += f":fx:{item.effects}"
+
                 sig_parts.append(part)
+            if any(item.effects for item in props.layer_list):
+                sig_parts.append(f"light:{props.global_light_angle:g}:{props.global_light_altitude:g}")
             props.structure_signature = "|".join(sig_parts)
 
             for item in props.layer_list:
@@ -572,6 +602,9 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
                 print(f"BPSD: Unknown blend mode {node.get('blend_mode')} on {item.name}, using Normal")
                 item.blend_mode = 'NORMAL'
             item.opacity = node.get('opacity', 1.0)
+            item.fill_opacity = node.get('fill_opacity', 1.0)
+            effects = node.get('effects')
+            item.effects = json.dumps(effects, separators=(',', ':')) if effects else ''
             item.adjustment_type = node.get('adjustment_type', '')
             adjustment_data = node.get('adjustment_data')
             item.adjustment_data = json.dumps(adjustment_data, separators=(',', ':')) if adjustment_data else ''
@@ -912,6 +945,7 @@ def bpsd_undo_pre_handler(scene, *args):
 
 @persistent
 def bpsd_undo_post_handler(scene, *args):
+    fx_preview.request_refresh()
     want = _undo_selection
     try:
         if want is None or want["index"] < 0 or scene.name != want["scene"]:
@@ -961,6 +995,7 @@ def register():
     bpy.app.timers.register(ui_ops.image_dirty_watcher, persistent=True)
     bpy.app.timers.register(auto_sync_check, persistent=True)
     bpy.app.timers.register(ps_status_check, persistent=True)
+    fx_preview.register()
     bpy.app.handlers.load_post.append(bpsd_load_post_handler)
     bpy.app.handlers.save_pre.append(bpsd_save_pre_handler)
     bpy.app.handlers.undo_pre.append(bpsd_undo_pre_handler)
@@ -1002,6 +1037,8 @@ def unregister():
         bpy.app.timers.unregister(ps_status_check)
     except:
         pass
+
+    fx_preview.unregister()
 
     # Nothing will collect it once the timer is gone.
     if _status_probe is not None:
