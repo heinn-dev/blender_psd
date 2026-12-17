@@ -7,6 +7,7 @@ import numpy as np
 import photoshopapi as psapi
 from . import psd_engine
 from . import ps_bridge
+from . import sync_prefs
 import subprocess
 import time
 
@@ -71,7 +72,7 @@ def image_dirty_watcher():
         runtime_state.set_dirty(img.name, current_dirty)
 
         if was_dirty and not current_dirty and not img.get("bpsd_is_temp"):
-            if props.auto_save_on_image_save:
+            if sync_prefs.save_on_image_save():
                 images_to_save.append(img.name)
 
     if images_to_save:
@@ -167,6 +168,48 @@ def _set_material_paint_slot(context, obj, mat, image):
 
     if slot >= 0 and mat.paint_active_slot != slot:
         mat.paint_active_slot = slot
+
+def keep_paint_target(context, props):
+    """Point Material-mode painting back at the selected layer after the PSD node tree was rebuilt.
+
+    A rebuild recreates every node, so the image node Blender was painting through is gone and painting falls
+    back to the first slot (the bottom layer), while the sidebar still shows the selection. Making the selected
+    layer's node the group's active node keeps it for the next slot refresh (entering paint mode); in paint mode
+    the slot is set now.
+    """
+    index = props.active_layer_index
+    image = None
+    if props.stencil_is_target:
+        from . import paint_mask_ops
+        image = paint_mask_ops.stencil_image()
+    elif not (0 <= index < len(props.layer_list)):
+        return
+    else:
+        item = props.layer_list[index]
+        if item.temp_channel_active and not props.active_is_mask:
+            image = bpy.data.images.get(f"Temp_LayerID_{item.layer_id}")
+        if image is None:
+            image = find_loaded_image(props.active_psd_path, index, props.active_is_mask, item.layer_id)
+    if image is None:
+        return
+
+    ng = bpy.data.node_groups.get(get_psd_group_name(props.active_psd_path))
+    if ng is not None:
+        node = next((n for n in ng.nodes if n.type == 'TEX_IMAGE' and n.image == image), None)
+        if node is not None:
+            ng.nodes.active = node
+
+    ts = context.scene.tool_settings.image_paint if context.scene else None
+    obj = getattr(context, "active_object", None)
+    if ts is None or ts.mode != 'MATERIAL' or obj is None or obj.mode != 'TEXTURE_PAINT':
+        return
+    mat = obj.active_material
+    if mat is None or not mat.use_nodes:
+        return
+    # The slot list still holds the old, freed nodes until the depsgraph runs
+    context.view_layer.update()
+    _set_material_paint_slot(context, obj, mat, image)
+
 
 def tag_redraw_views(context):
     wm = context.window_manager
@@ -370,6 +413,38 @@ def focus_image_editor(context, image):
     tag_redraw_views(context)
 
 
+def focus_paint_image(context, image):
+    """Show image in the Image Editor and paint on it, for images that aren't layers (the stencil): in Material
+    mode through its node in the PSD node group."""
+    if context.screen:
+        for area in context.screen.areas:
+            if area.type == 'IMAGE_EDITOR':
+                _set_image_keep_view(context, area, image)
+                break
+    ts = bpy.context.tool_settings.image_paint
+    if ts.canvas != image:
+        ts.canvas = image
+    obj = context.active_object
+    if ts.mode == "MATERIAL" and obj and obj.active_material and obj.active_material.use_nodes:
+        props = context.scene.bpsd_props
+        ng = bpy.data.node_groups.get(get_psd_group_name(props.active_psd_path))
+        node = next((n for n in ng.nodes if n.type == 'TEX_IMAGE' and n.image == image), None) if ng else None
+        if node is not None:
+            ng.nodes.active = node
+        _set_material_paint_slot(context, obj, obj.active_material, image)
+    tag_redraw_views(context)
+
+
+def sync_switched(context, props):
+    """The sidebar's Sync switch was flipped. Coming back on, Photoshop gets the saves it missed; changes made on
+    disk meanwhile are picked up by auto_sync_check as usual (it compares the file's mtime)."""
+    if not props.sync_enabled or not props.active_psd_path or not os.path.exists(props.active_psd_path):
+        return
+    if props.ps_stale and sync_prefs.sync_to_ps(props) and not is_photoshop_file_unsaved(props.active_psd_path):
+        run_photoshop_refresh(props.active_psd_path)
+        props.ps_stale = False
+
+
 def run_photoshop_refresh(target_psd_path):
     current_dir = os.path.join(os.path.dirname(__file__), "interop")
 
@@ -528,6 +603,8 @@ class BPSD_OT_select_layer(bpy.types.Operator):
 
     def execute(self, context):
         props = context.scene.bpsd_props
+        from . import paint_mask_ops
+        paint_mask_ops.leave_target(context)
 
         props.active_layer_index = self.index
         props.active_layer_path = self.path
@@ -568,6 +645,7 @@ class BPSD_OT_select_layer(bpy.types.Operator):
                 if node_ops.ensure_selected_mask_node(props, mask_img):
                     focus_image_editor(context, mask_img)
 
+        paint_mask_ops.update_brush_colors(context)
         return {'FINISHED'}
 
 # make it so reloading something other than a normal layer just changes properties or whatever
@@ -734,9 +812,13 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
             item.is_property_dirty = False
             item.is_bpsd_dirty = False
             item.is_adjustment_dirty = False
+            item.is_visibility_dirty = False
+            item.psd_is_visible = item.is_visible
         elif (item.layer_id, item.path) in prop_keys:
             item.is_property_dirty = False
             item.is_adjustment_dirty = False
+            item.is_visibility_dirty = False
+            item.psd_is_visible = item.is_visible
 
 
 def perform_save_images(context, psd_path, images, property_items=None, force=False, allow_push=True):
@@ -756,6 +838,15 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 or not item.adjustment_data:
             return None
         return {'levels': item.posterize_levels}
+
+    def pending_levels(item):
+        if item is None or not item.is_adjustment_dirty or item.adjustment_type != 'levels' \
+                or not item.adjustment_data:
+            return None
+        try:
+            return json.loads(item.adjustment_data)
+        except ValueError:
+            return None
 
     def pending_curve(item):
         # The editor's curve goes into the layer's XMP along with the gradient it was fitted to
@@ -815,10 +906,12 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
             'layer_id': layer_id,
             'blend_mode': b_mode,
             'opacity': opac,
+            'visible': item.is_visible if item and (item.is_visibility_dirty or force) else None,
             'name': item.name if item else layer_path,
             'gradient': pending_gradient(item),
             'gradient_curve': pending_curve(item),
             'posterize': pending_posterize(item),
+            'levels': pending_levels(item),
         })
         valid_images.append(img)
     
@@ -839,11 +932,14 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 'height': props.psd_height,
                 'is_mask': False,
                 'layer_id': item.layer_id,
-                'blend_mode': item.blend_mode,
-                'opacity': item.opacity,
+                # Only what Blender changed, so Photoshop's own edits since the last sync stay
+                'blend_mode': item.blend_mode if (item.is_property_dirty or force) else None,
+                'opacity': item.opacity if (item.is_property_dirty or force) else None,
+                'visible': item.is_visible if (item.is_visibility_dirty or force) else None,
                 'gradient': pending_gradient(item),
                 'gradient_curve': pending_curve(item),
                 'posterize': pending_posterize(item),
+                'levels': pending_levels(item),
             })
             valid_prop_items.append(item)
 
@@ -870,12 +966,13 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
 
         # Re-read from the scene: on the fallback path this runs from a timer,
         # long after the operator's context went away.
-        if scene.bpsd_props.auto_refresh_ps:
+        if sync_prefs.sync_to_ps(scene.bpsd_props):
             if is_photoshop_file_unsaved(psd_path):
                 return {'WARNING'}, "Saved to disk, but Photoshop refresh skipped (Unsaved changes in PS)."
             run_photoshop_refresh(psd_path)
             return {'FINISHED'}, "Saved & Refreshed Photoshop."
 
+        scene.bpsd_props.ps_stale = True
         return {'FINISHED'}, "Saved to disk."
 
     # Fast path: push only the changed layers into the open document and let
@@ -883,8 +980,7 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
     # property-only updates ride along as specs with no image.
     can_push = (
         allow_push
-        and props.use_ps_direct_sync
-        and props.auto_refresh_ps
+        and sync_prefs.push_directly(props)
         and ps_bridge.is_available()
     )
 
@@ -1104,7 +1200,7 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
         # Collect dirty properties
         dirty_props = []
         for item in props.layer_list:
-            if self.force or item.is_property_dirty:
+            if self.force or item.is_property_dirty or item.is_visibility_dirty:
                 dirty_props.append(item)
 
         if not images_to_save and not dirty_props:
@@ -1131,7 +1227,7 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
             return {'FINISHED'}
 
 def has_unsaved_changes(props):
-    if any(item.is_property_dirty or item.is_bpsd_dirty for item in props.layer_list):
+    if any(item.is_property_dirty or item.is_bpsd_dirty or item.is_visibility_dirty for item in props.layer_list):
         return True
     return any(img.is_dirty for img in bpy.data.images
                if img.get("bpsd_managed") and not img.get("bpsd_is_temp")
@@ -1177,9 +1273,11 @@ class _AddAdjustmentLayer:
             return {'CANCELLED'}
 
         refreshed = False
-        if props.auto_refresh_ps and not is_photoshop_file_unsaved(psd_path):
+        if sync_prefs.sync_to_ps(props) and not is_photoshop_file_unsaved(psd_path):
             run_photoshop_refresh(psd_path)
             refreshed = True
+        elif not sync_prefs.sync_to_ps(props):
+            props.ps_stale = True
 
         # Rebuild the layer list from the file and select the new layer
         bpy.ops.bpsd.connect_psd('EXEC_DEFAULT')
@@ -1190,7 +1288,7 @@ class _AddAdjustmentLayer:
                 props.active_is_mask = False
                 break
 
-        if props.auto_refresh_ps and not refreshed:
+        if sync_prefs.sync_to_ps(props) and not refreshed:
             self.report({'WARNING'}, f"Added '{self.layer_name}', but Photoshop has unsaved changes and wasn't refreshed.")
         else:
             self.report({'INFO'}, f"Added '{self.layer_name}'.")
@@ -1227,6 +1325,18 @@ class BPSD_OT_add_posterize(_AddAdjustmentLayer, bpy.types.Operator):
     def execute(self, context):
         return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_posterize(
             path, self.levels, self.layer_name, above_id, above_path))
+
+
+class BPSD_OT_add_levels(_AddAdjustmentLayer, bpy.types.Operator):
+    bl_idname = "bpsd.add_levels"
+    bl_label = "Add Levels"
+    bl_description = "Add a levels layer to the PSD above the active layer (at the top if none is active)"
+
+    layer_name: bpy.props.StringProperty(name="Name", default="Levels") # type: ignore
+
+    def execute(self, context):
+        return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_levels(
+            path, None, self.layer_name, above_id, above_path))
 
 
 class BPSD_OT_clean_orphans(bpy.types.Operator):
@@ -1285,6 +1395,9 @@ class BPSD_OT_reload_all(bpy.types.Operator):
     bl_idname = "bpsd.reload_all"
     bl_label = "Reload Loaded Layers"
     bl_description = "Reload all loaded layers from the PSD file"
+
+    # False: only re-tag the images with their layers' new places, after an edit that moved layers around
+    read_pixels: bpy.props.BoolProperty(default=True, options={'SKIP_SAVE', 'HIDDEN'}) # type: ignore
 
     def execute(self, context):
         props = context.scene.bpsd_props
@@ -1349,6 +1462,10 @@ class BPSD_OT_reload_all(bpy.types.Operator):
         if not requests:
             self.report({'INFO'}, "No layers to reload.")
             return {'CANCELLED'}
+        if not self.read_pixels:
+            if os.path.exists(props.active_psd_path):
+                props.last_known_mtime_str = str(os.path.getmtime(props.active_psd_path))
+            return {'FINISHED'}
 
         self.report({'INFO'}, f"Reloading {len(requests)} layers...")
 
@@ -1395,40 +1512,6 @@ class BPSD_OT_reload_all(bpy.types.Operator):
 
         self.report({'INFO'}, f"Reloaded {success_count} layers ({unchanged_count} unchanged).")
         return {'FINISHED'}
-
-class BPSD_OT_toggle_visibility(bpy.types.Operator):
-    bl_idname = "bpsd.toggle_visibility"
-    bl_label = "Toggle Visibility"
-    bl_description = "Show or hide the layer in Blender. Shift-click: use the PSD's visibility"
-
-    index: bpy.props.IntProperty() # type: ignore
-
-    def invoke(self, context, event):
-        props = context.scene.bpsd_props
-        item = props.layer_list[self.index]
-
-        if event.shift:
-            item.visibility_override = 'PSD'
-        else:
-            if item.visibility_override == 'PSD':
-                if item.is_visible and not item.hidden_by_parent:
-                    item.visibility_override = 'HIDE'
-                else:
-                    item.visibility_override = 'SHOW'
-
-            elif item.visibility_override == 'HIDE':
-                 item.visibility_override = 'SHOW'
-
-            elif item.visibility_override == 'SHOW':
-                 item.visibility_override = 'HIDE'
-
-        try:
-            bpy.ops.bpsd.update_psd_nodes('EXEC_DEFAULT')
-        except Exception:
-            pass
-
-        return {'FINISHED'}
-
 
 class BPSD_OT_load_all_layers(bpy.types.Operator):
     bl_idname = "bpsd.load_all_layers"
@@ -1570,125 +1653,35 @@ class BPSD_OT_debug_rw_test(bpy.types.Operator):
             traceback.print_exc()
             return {'CANCELLED'}
 
-class BPSD_OT_create_psd(bpy.types.Operator):
-    bl_idname = "bpsd.create_psd"
-    bl_label = "Create New PSD"
-    bl_description = "Create a new PSD file with one empty layer"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH') # type: ignore
-    width: bpy.props.IntProperty(name="Width", default=1024, min=1, max=30000) # type: ignore
-    height: bpy.props.IntProperty(name="Height", default=1024, min=1, max=30000) # type: ignore
-
-    def execute(self, context):
-        if not self.filepath:
-            self.report({'ERROR'}, "No filepath specified")
-            return {'CANCELLED'}
-
-        if not self.filepath.endswith('.psd'):
-            self.filepath += '.psd'
-
-        if psd_engine.create_psd(self.filepath, self.width, self.height):
-            self.report({'INFO'}, f"Created PSD: {self.filepath}")
-
-            img = bpy.data.images.load(self.filepath, check_existing=True)
-            if img:
-                props = context.scene.bpsd_props
-                props.active_psd_image = img.name
-                bpy.ops.bpsd.connect_psd('EXEC_DEFAULT')
-
-            return {'FINISHED'}
-        else:
-            self.report({'ERROR'}, "Failed to create PSD")
-            return {'CANCELLED'}
-
-    def invoke(self, context, event):
-        context.window_manager.fileselect_add(self)
-        return {'RUNNING_MODAL'}
-
-class BPSD_OT_rename_layer(bpy.types.Operator):
-    bl_idname = "bpsd.rename_layer"
-    bl_label = "Rename Layer"
-    bl_description = "Rename the selected layer in the PSD file"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    new_name: bpy.props.StringProperty(name="New Name", default="") # type: ignore
-
-    def execute(self, context):
-        props = context.scene.bpsd_props
-
-        if props.active_layer_index < 0:
-            self.report({'ERROR'}, "No layer selected")
-            return {'CANCELLED'}
-
-        item = props.layer_list[props.active_layer_index]
-
-        if not self.new_name:
-            self.report({'ERROR'}, "Name cannot be empty")
-            return {'CANCELLED'}
-
-        if psd_engine.rename_layer(props.active_psd_path, item.layer_id, self.new_name):
-            self.report({'INFO'}, f"Renamed layer to: {self.new_name}")
-            bpy.ops.bpsd.connect_psd('EXEC_DEFAULT')
-            return {'FINISHED'}
-        else:
-            self.report({'ERROR'}, "Failed to rename layer")
-            return {'CANCELLED'}
-
-    def invoke(self, context, event):
-        props = context.scene.bpsd_props
-        if props.active_layer_index >= 0:
-            item = props.layer_list[props.active_layer_index]
-            self.new_name = item.name
-        return context.window_manager.invoke_props_dialog(self)
-
-class BPSD_OT_toggle_layer_visibility_psd(bpy.types.Operator):
-    bl_idname = "bpsd.toggle_layer_visibility_psd"
-    bl_label = "Toggle Layer Visibility in PSD"
-    bl_description = "Toggle the layer's visibility in the PSD file"
-
-    layer_id: bpy.props.IntProperty() # type: ignore
-
-    def execute(self, context):
-        props = context.scene.bpsd_props
-
-        item = None
-        for layer_item in props.layer_list:
-            if layer_item.layer_id == self.layer_id:
-                item = layer_item
-                break
-
-        if not item:
-            return {'CANCELLED'}
-
-        new_visibility = not item.is_visible
-
-        if psd_engine.set_layer_visibility(props.active_psd_path, self.layer_id, new_visibility):
-            bpy.ops.bpsd.connect_psd('EXEC_DEFAULT')
-            return {'FINISHED'}
-        else:
-            self.report({'ERROR'}, "Failed to toggle visibility")
-            return {'CANCELLED'}
-
 class BPSD_OT_set_clipping_mask(bpy.types.Operator):
     bl_idname = "bpsd.set_clipping_mask"
-    bl_label = "Toggle Clipping Mask"
-    bl_description = "Toggle whether this layer clips to the layer below"
+    bl_label = "Clipping Mask"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def description(cls, context, properties):
+        props = context.scene.bpsd_props
+        index = props.active_layer_index
+        if 0 <= index < len(props.layer_list) and props.layer_list[index].is_clipping_mask:
+            return "Release the clipping mask"
+        return "Clip the layer to the layer below (Create Clipping Mask)"
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.bpsd_props
+        return 0 <= props.active_layer_index < len(props.layer_list)
 
     def execute(self, context):
+        from . import layer_ops
         props = context.scene.bpsd_props
-
-        if props.active_layer_index < 0:
-            self.report({'ERROR'}, "No layer selected")
-            return {'CANCELLED'}
-
         item = props.layer_list[props.active_layer_index]
-        new_clipping = not item.is_clipping_mask
+        clip = not item.is_clipping_mask
+        layer_id, path = item.layer_id, item.path
 
-        if psd_engine.set_clipping_mask(props.active_psd_path, item.layer_id, new_clipping):
-            self.report({'INFO'}, f"Clipping mask: {new_clipping}")
-            bpy.ops.bpsd.connect_psd('EXEC_DEFAULT')
-            return {'FINISHED'}
-        else:
-            self.report({'ERROR'}, "Failed to set clipping mask")
-            return {'CANCELLED'}
+        def change(psd_path):
+            def edit(layered_file):
+                layer, _, _ = psd_engine._require(layered_file, layer_id, path)
+                layer.clipping_mask = clip
+                return True
+            return psd_engine._edit(psd_path, edit)
+        return layer_ops.structure_edit(self, context, "Clipping Mask", change)

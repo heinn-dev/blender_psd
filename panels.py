@@ -7,12 +7,15 @@ from . import paint_mask_ops
 from . import gradient_editor
 from . import layer_effects
 from . import fx_preview
+from . import layer_ops
+from . import gradient_ramp
 
-_ADJUSTMENT_ICONS = {
+ADJUSTMENT_ICONS = {
     'hue_saturation': 'MOD_HUE_SATURATION',
     'curves': 'FCURVE',
     'gradient_map': 'COLOR',
     'posterize': 'IPO_CONSTANT',
+    'levels': 'SEQ_HISTOGRAM',
 }
 
 
@@ -23,202 +26,206 @@ def get_icon(item):
         case 'SMART':
             return 'OUTLINER_DATA_LATTICE'
         case 'ADJUSTMENT':
-            return _ADJUSTMENT_ICONS.get(item.adjustment_type, 'CURVE_DATA')
+            return ADJUSTMENT_ICONS.get(item.adjustment_type, 'CURVE_DATA')
         case 'UNKNOWN':
             return 'FILE'
     return 'IMAGE_DATA'
 
-def draw_layer_item(layout, props, item, index, current_indent):
-    split = layout.split(factor=0.75)
-    row = split.row(align=True)
-    vis_row = split.row(align=True)
-    vis_row.alignment = 'RIGHT'
 
-    if item.visibility_override != 'PSD':
-        vis_row.alert = True
+# --- the selected layer -----------------------------------------------------------------------------------------
 
-    is_active_row = (index == props.active_layer_index)
+def _strip(layout):
+    """Joined icon buttons, drawn like the Reload / Close / Sync row."""
+    return layout.row(align=True)
 
-    ind = current_indent
-    icon = get_icon(item)
-    
-    if item.layer_type == "GROUP":
-        ind -= 1
 
-    effective_vis = item.is_visible
-    if item.visibility_override == 'SHOW': effective_vis = True
-    elif item.visibility_override == 'HIDE': effective_vis = False
+def draw_layer_toolbar(layout, props, item):
+    row = layout.row()
+    row.prop(item, "name", text="", icon=get_icon(item))
+    strip = _strip(row)
+    sub = strip.row(align=True)
+    sub.enabled = item.layer_type in {'LAYER', 'SMART'} or (props.active_is_mask and item.has_mask)
+    sub.operator("bpsd.stencil_from_layer", text="", icon='SELECT_SET')
+    sub.menu("BPSD_MT_stencil_from_layer", text="", icon='DOWNARROW_HLT')
+    strip.operator("bpsd.set_clipping_mask", text="", icon='TRACKING_FORWARDS', depress=item.is_clipping_mask)
+    mask_on = props.active_is_mask and item.has_mask and not props.stencil_is_target
+    strip.operator("bpsd.mask_button", text="", icon='MOD_MASK', depress=mask_on)
+    strip.menu("BPSD_MT_layer_mask", text="", icon='DOWNARROW_HLT')
+    strip.menu("BPSD_MT_layer_style", text="", icon='SHADERFX')
 
-    if item.hidden_by_parent:
-        eye = "KEYFRAME"
-    else:
-        eye = "LAYER_ACTIVE" if effective_vis else "LAYER_USED"
-
-    row.separator(factor=min(( max(ind + 2, 0) * 1.2), 8))
-    row.alignment = 'LEFT'
-    
-    
-    if item.is_clipping_mask:
-        row.label(text='', icon = 'TRACKING_FORWARDS')
-
-    # Determine display name
-    display_name = item.name
-
-    # Check for dirty state
-    has_unsaved = item.is_property_dirty or item.is_bpsd_dirty
-    # img_c = ui_ops.find_loaded_image(props.active_psd_path, index, False, item.layer_id)
-    # if img_c and img_c.is_dirty: has_unsaved = True
-
-    if not has_unsaved and item.has_mask:
-        img_m = ui_ops.find_loaded_image(props.active_psd_path, index, True, item.layer_id)
-        if img_m and img_m.is_dirty: has_unsaved = True
-        
-    if has_unsaved:
-        display_name += " *"
-
-    # if item.layer_type in {"GROUP", "ADJUSTMENT", "UNKNOWN"}:
-    #     layer_sub = row.row(align=True)
-    #     layer_sub.alignment = 'LEFT'
-    #     op = layer_sub.operator( "bpsd.select_layer", text=display_name, icon=icon, emboss=False )
-    #     op.index = index
-    #     op.path = item.path
-    #     op.layer_id = item.layer_id
-    #     op.is_mask = False
-    # else:
-    layer_sub = row.row(align=True)
-    layer_sub.alert = (is_active_row and not props.active_is_mask)
-    layer_sub.alignment = 'LEFT'
-
-    op = layer_sub.operator( "bpsd.select_layer", text=display_name, icon=icon, emboss=False )
-    op.index = index
-    op.path = item.path
-    op.layer_id = item.layer_id
-    op.is_mask = False
-
-    if item.has_mask:
-        mask_sub = row.row(align=True)
-        mask_sub.alert = (is_active_row and props.active_is_mask)
-        mask_sub.alignment = 'LEFT'
-
-        op = mask_sub.operator( "bpsd.select_layer", icon='MOD_MASK', emboss=False, text="" )
-        op.index = index
-        op.path = item.path
-        op.layer_id = item.layer_id
-        op.is_mask = True
-        
-        
-
-    op = vis_row.operator("bpsd.toggle_visibility", text="", icon=eye, emboss=False)
-    op.index = index
 
 def draw_layer_panel(layout, props, item):
-    item = props.layer_list[props.active_layer_index]
+    draw_layer_toolbar(layout, props, item)
 
-    icon = get_icon(item)
-    layout.label(text=f"{item.name}", icon=icon)
-    
-    box = layout.box()
-    # row = box.row(align=True)
-    # row.alignment = 'LEFT'
-    # row = box.row()
-    
-    col = box.column()
-    
-    row = col.row()
-    row.scale_y = 0.8
-    
-    sub_row = row.row(align=True)
-    sub_row.alignment = 'LEFT'
-    
+    col = layout.column(align=True)
+    row = col.row(align=True)
     # Adjustments the preview can compute use their real blend mode; the rest
     # get a stand-in colour with its own mode (Adjustment Visualization below)
     visualized = item.layer_type == 'ADJUSTMENT' and not node_ops.is_live_adjustment(item)
-    if visualized:
-        sub_row.prop(item, "adj_vis_blend_mode", text="")
-    else:
-        sub_row.prop(item, "blend_mode", text="")
-        
-    sub_row.separator()
-    # sub_row.enabled = False
-    
+    row.prop(item, "adj_vis_blend_mode" if visualized else "blend_mode", text="")
+    row.prop(item, "opacity", text="Opacity", slider=True)
     if item.layer_type == "LAYER":
-        sub_row = row.row(align=True)
-        sub_row.separator()
-        sub_row.alignment = 'RIGHT'
-        op = sub_row.operator("bpsd.load_layer", text="", icon='FILE_REFRESH')
+        op = row.operator("bpsd.load_layer", text="", icon='FILE_REFRESH')
         op.layer_path = item.path
         op.layer_id = item.layer_id
-    
-    row = col.row()
-    row.prop(item, "opacity", text="Opacity", slider=True)
-    row.scale_y = 0.8
 
-    row = col.row()
-    row.scale_y = 0.8
-    row.operator("bpsd.rename_layer", text="Rename", icon='GREASEPENCIL')
-
-    if item.adjustment_type == 'gradient_map':
-        draw_gradient_map(col, item)
-    elif item.adjustment_type == 'posterize' and item.adjustment_data:
-        box = col.box()
-        box.prop(item, "posterize_levels", slider=True)
-
-    draw_layer_effects(col, item)
-
-    paint_mask_ops.draw_paint_mask(col, bpy.context, props)
+    draw_adjustment(layout, props, item, visualized)
+    draw_layer_effects(layout, props, item)
 
     # A channel edit in progress must stay finishable with the tools collapsed.
     if item.layer_type == 'LAYER' and item.temp_channel_active:
-        row = col.row(align=True)
+        row = layout.row(align=True)
         row.alert = True
         row.operator("bpsd.save_channels", text="Save Channels", icon='FILE_TICK')
         row.operator("bpsd.cancel_channels", text="Cancel", icon='X')
 
     # One switch for every layer (a scene property), so it stays open or
     # closed while clicking through the list.
-    header, body = col.panel_prop(props, "show_layer_tools")
+    header, body = layout.panel_prop(props, "show_layer_tools")
     header.label(text="Layer Tools")
     if body is not None:
         draw_layer_tools(body.column(), props, item, visualized)
 
 
-class BPSD_MT_add_adjustment(bpy.types.Menu):
-    bl_label = "Add Adjustment Layer"
-    bl_description = "Add an adjustment layer to the PSD above the active layer"
+def draw_levels(col, item):
+    """A levels layer's settings, one channel (or the composite) at a time, laid out like Photoshop's."""
+    box = col.box()
+    box.row().prop(item, "levels_channel", expand=True)
+    sub = box.column(align=True)
+    sub.label(text="Input Levels")
+    row = sub.row(align=True)
+    row.prop(item, "levels_input_black", text="")
+    row.prop(item, "levels_gamma", text="")
+    row.prop(item, "levels_input_white", text="")
+    sub = box.column(align=True)
+    sub.label(text="Output Levels")
+    row = sub.row(align=True)
+    row.prop(item, "levels_output_black", text="")
+    row.prop(item, "levels_output_white", text="")
 
-    def draw(self, context):
-        layout = self.layout
-        layout.operator("bpsd.add_gradient_map", text="Gradient Map", icon=_ADJUSTMENT_ICONS['gradient_map'])
-        layout.operator("bpsd.add_posterize", text="Posterize", icon=_ADJUSTMENT_ICONS['posterize'])
 
 
-def draw_layer_effects(col, item):
-    """Read-only summary of the layer style and fill, as Photoshop has them."""
+ADJUSTMENT_LABELS = {'gradient_map': "Gradient Map", 'levels': "Levels", 'posterize': "Posterize"}
+
+
+def draw_adjustment(layout, props, item, visualized):
+    """An adjustment layer's settings, in a sub-panel that stays open or closed across layers."""
+    if item.layer_type != 'ADJUSTMENT':
+        return
+    label = ADJUSTMENT_LABELS.get(item.adjustment_type, item.adjustment_type.replace("_", " ").title() or "Adjustment")
+    header, body = layout.panel("BPSD_adjustment", default_closed=False)
+    header.label(text=label, icon=ADJUSTMENT_ICONS.get(item.adjustment_type, 'CURVE_DATA'))
+    if body is None:
+        return
+    col = body.column()
+    if item.adjustment_type == 'gradient_map':
+        draw_gradient_map(col, props, item)
+    elif item.adjustment_type == 'posterize' and item.adjustment_data:
+        col.prop(item, "posterize_levels", slider=True)
+    elif item.adjustment_type == 'levels' and item.adjustment_data:
+        draw_levels(col, item)
+    else:
+        col.label(text="Edited in Photoshop only", icon='INFO')
+    if visualized:
+        col.label(text="Preview stand-in:")
+        row = col.row()
+        row.prop(item, "adj_vis_color", text="")
+        row.prop(item, "adj_vis_alpha", text="Alpha", slider=True)
+
+
+def draw_gradient_map(col, props, item):
+    gradient = item.get_gradient()
+    if gradient is None:
+        # Noise gradients and non-RGB stops aren't decoded
+        col.label(text="Gradient can only be edited in Photoshop", icon='INFO')
+        return
+    gradient_ramp.draw(col, props, item, gradient)
+    row = col.row(align=True)
+    row.scale_y = 0.8
+    row.prop(item, "gradient_method", text="")
+    row.prop(item, "gradient_reversed", toggle=True)
+    row.prop(item, "gradient_dithered", toggle=True)
+    text = "Edit Oklch Curves..." if gradient_editor.has_curve(props, item) else "Edit as Oklch Curves..."
+    col.operator("bpsd.open_gradient_editor", icon='IPO_BEZIER', text=text).layer_id = item.layer_id
+
+
+class BPSD_OT_effect_info(bpy.types.Operator):
+    bl_idname = "bpsd.effect_info"
+    bl_label = "Effect"
+    bl_options = {'INTERNAL'}
+
+    info: bpy.props.StringProperty(options={'SKIP_SAVE'}) # type: ignore
+
+    @classmethod
+    def description(cls, context, properties):
+        return properties.info
+
+    def execute(self, context):
+        return {'CANCELLED'}
+
+
+def _effect_rows(item):
+    """(listing entry, settings or None for an effect that is off), in the style's order."""
+    effects = item.get_effects() or {}
+    settings = iter(effects.get("effects", []))
+    listing = effects.get("listing")
+    if listing is None:          # read before effects were listed
+        return [({"kind": e.get("kind"), "key": "", "index": 0, "enabled": True, "summary": layer_effects.summary(e)}, e)
+                for e in effects.get("effects", [])]
+    return [(entry, next(settings, None) if entry["enabled"] else None) for entry in listing]
+
+
+def draw_layer_effects(layout, props, item):
+    """The layer style: each effect with its own eye, details in the name's tooltip."""
     effects = item.get_effects()
     if not effects and item.fill_opacity >= 0.999:
         return
-    box = col.box()
-    sub = box.column(align=True)
-    sub.scale_y = 0.8
-    if item.fill_opacity < 0.999:
-        sub.label(text=f"Fill: {round(item.fill_opacity * 100)}%", icon='MOD_OPACITY')
+    header, body = layout.panel("BPSD_layer_style", default_closed=False)
+    header.label(text="Layer Style", icon='SHADERFX')
     if effects:
-        hidden = not effects.get("visible", True)
-        sub.label(text="Layer Style (hidden in Photoshop)" if hidden else "Layer Style", icon='SHADERFX')
-        drawn = fx_preview.drawn_effect_dicts(bpy.context.scene.bpsd_props, item)
-        for effect in effects.get("effects", []):
-            row = sub.row()
-            row.active = not hidden
-            text = layer_effects.summary(effect)
-            if effect in drawn:
-                missing = _missing_in_preview(effect)
+        visible = effects.get("visible", True)
+        header.operator("bpsd.toggle_effects_visible", text="", emboss=False,
+                        icon='HIDE_OFF' if visible else 'HIDE_ON')
+    if body is None:
+        return
+    col = body.column(align=True)
+    if item.fill_opacity < 0.999:
+        col.label(text=f"Fill: {round(item.fill_opacity * 100)}%", icon='MOD_OPACITY')
+    if not effects:
+        return
+    hidden = not effects.get("visible", True)
+    drawn = fx_preview.drawn_effect_dicts(props, item)
+    any_drawn = False
+    for entry, settings in _effect_rows(item):
+        row = col.row(align=True)
+        row.active = entry["enabled"] and not hidden
+        eye = row.operator("bpsd.toggle_effect", text="", emboss=False,
+                           icon='HIDE_OFF' if entry["enabled"] else 'HIDE_ON')
+        eye.key, eye.index, eye.enabled = entry["key"], entry["index"], not entry["enabled"]
+        row.enabled = bool(entry["key"])
+        info = entry.get("summary", "")
+        note = None
+        if settings is not None:
+            if settings in drawn:
+                any_drawn = True
+                missing = _missing_in_preview(settings)
                 if missing:
-                    text += f" (no {' / '.join(missing)} in preview)"
-                row.label(text=text, icon='CHECKMARK')
+                    note = f"The preview leaves out: {', '.join(missing)}"
+            elif item.layer_type == 'ADJUSTMENT' and not (item.has_mask and item.mask_enabled):
+                note = "An adjustment layer without a mask has no edges: Photoshop draws none of its effects"
             else:
-                row.label(text=text + ("" if hidden else " (not in preview)"))
-        if drawn:
-            sub.prop(bpy.context.scene.bpsd_props, "bevel_live")
+                note = "Not drawn in the preview"
+        label = layer_effects.EFFECT_LABELS.get(entry["kind"], str(entry["kind"]).replace("_", " ").title())
+        name = row.row(align=True)
+        name.alignment = 'LEFT'
+        op = name.operator("bpsd.effect_info", text=label, emboss=False)
+        op.info = info + (f"\n{note}" if note else "")
+        if note and entry["enabled"] and not hidden:
+            warn = row.row(align=True)
+            warn.alignment = 'RIGHT'
+            warn.label(text="", icon='ERROR')
+    if any_drawn:
+        body.prop(props, "bevel_live", text="Live While Painting")
 
 
 def _missing_in_preview(effect):
@@ -227,49 +234,26 @@ def _missing_in_preview(effect):
     if effect.get("kind") == "bevel_emboss":
         return [name for name, key in (("Contour", "contour"), ("Texture", "texture"))
                 if effect.get(key, {}).get("enabled")]
-    if effect.get("kind") == "drop_shadow":
-        return ["Noise"] if effect.get("noise", 0.0) > 0.0 else []
-    return []
+    kind = effect.get("kind")
+    missing = []
+    if kind in ("drop_shadow", "inner_shadow", "outer_glow", "inner_glow") and effect.get("noise", 0.0) > 0.0:
+        missing.append("Noise")
+    if kind in ("outer_glow", "inner_glow") and effect.get("gradient"):
+        missing.append("Gradient")
+    if kind == "stroke":
+        fill = effect.get("fill_type", "color")
+        if fill != "color":
+            missing.append(f"{fill.title()} Fill")
+        if effect.get("overprint"):
+            missing.append("Overprint")
+    return missing
 
-
-def draw_gradient_map(col, item):
-    gradient = item.get_gradient()
-    box = col.box()
-    if gradient is None:
-        # Noise gradients and non-RGB stops aren't decoded
-        box.label(text="Gradient can only be edited in Photoshop", icon='INFO')
-        return
-    box.label(text=f"Gradient Map ({len(gradient.get('stops', []))} stops)", icon='COLOR')
-    props = bpy.context.scene.bpsd_props
-    row = box.row()
-    row.operator("bpsd.open_gradient_editor", icon='IPO_BEZIER',
-                 text="Edit Curve" if gradient_editor.has_curve(props, item) else "Edit Gradient").layer_id = item.layer_id
-    row = box.row()
-    row.scale_y = 0.8
-    row.prop(item, "gradient_method", text="")
-    row = box.row(align=True)
-    row.scale_y = 0.8
-    row.prop(item, "gradient_reversed", toggle=True)
-    row.prop(item, "gradient_dithered", toggle=True)
 
 
 def draw_layer_tools(col, props, item, visualized):
     row = col.row()
     row.prop(item, "uv_override", text="UV Override")
     row.scale_y = 0.8
-
-    row = col.row()
-    row.scale_y = 0.8
-    clip_text = "Remove Clipping" if item.is_clipping_mask else "Set Clipping"
-    clip_icon = 'UNLINKED' if item.is_clipping_mask else 'LINKED'
-    row.operator("bpsd.set_clipping_mask", text=clip_text, icon=clip_icon)
-
-    if visualized:
-        box_adj = col.box()
-        box_adj.label(text="Adjustment Visualization")
-        row = box_adj.row()
-        row.prop(item, "adj_vis_color", text="")
-        row.prop(item, "adj_vis_alpha", text="Alpha", slider=True)
 
     if item.layer_type == 'LAYER' and not item.temp_channel_active:
         col.separator(factor=0.5)
@@ -309,6 +293,28 @@ def draw_layer_tools(col, props, item, visualized):
             op.distance, op.contrast, op.invert = dist, contrast, False
 
 
+# --- the panel ----------------------------------------------------------------------------------------------------
+
+def draw_layers_header(layout, props):
+    """"Layers", the stack's toolbar, then the stencil button (kept apart: it is about painting, not the PSD)."""
+    from . import paint_mask_ops
+    row = layout.row()
+    row.label(text="Layers")
+    strip = _strip(row)
+    strip.operator("bpsd.move_layer", text="", icon='TRIA_UP').direction = 'UP'
+    strip.operator("bpsd.move_layer", text="", icon='TRIA_DOWN').direction = 'DOWN'
+    strip.operator("bpsd.add_layer", text="", icon='ADD').kind = 'LAYER'
+    strip.menu("BPSD_MT_add_layer", text="", icon='DOWNARROW_HLT')
+    strip.operator("bpsd.delete_layer", text="", icon='TRASH')
+    strip.operator("bpsd.group_layer", text="", icon='NEWFOLDER')
+    strip.menu("BPSD_MT_move_to_group", text="", icon='FILE_PARENT')
+    row.separator(factor=1.0)
+    has_stencil = paint_mask_ops.stencil_image() is not None
+    stencil = _strip(row)
+    stencil.operator("bpsd.stencil_button", text="", icon='SELECT_SET', depress=has_stencil)
+    stencil.menu("BPSD_MT_new_stencil", text="", icon='DOWNARROW_HLT')
+
+
 class BPSD_PT_main_panel(bpy.types.Panel):
     bl_label = "Photoshop Sync"
     bl_idname = "BPSD_PT_main_panel"
@@ -319,10 +325,12 @@ class BPSD_PT_main_panel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         props = context.scene.bpsd_props
+        from . import paint_mask_ops
 
-        sync_col = layout.column(align=True)
-
-        sync_col.prop(props, "active_psd_image", text="")
+        col = layout.column(align=True)
+        row = col.row(align=True)
+        row.prop(props, "active_psd_image", text="")
+        row.operator("bpsd.new_psd", text="", icon='ADD')
         is_valid = props.active_psd_image != "NONE" and props.active_psd_image in bpy.data.images
 
         is_already_synced = False
@@ -333,134 +341,63 @@ class BPSD_PT_main_panel(bpy.types.Panel):
                 synced_path = os.path.normpath(props.active_psd_path)
                 is_already_synced = (selected_path == synced_path)
 
-        
-        row = sync_col.row(align=True)
-        button_text = "Reload from disk" if is_already_synced else "Sync file"
-        row.operator("bpsd.connect_psd", icon='FILE_REFRESH', text=button_text)
-        if is_already_synced:
-            row.operator("bpsd.stop_sync", icon='X')
+        row = col.row(align=True)
         row.enabled = is_valid
+        row.operator("bpsd.connect_psd", icon='FILE_REFRESH', text="Reload" if is_already_synced else "Open")
+        if is_already_synced:
+            row.operator("bpsd.stop_sync", text="Close", icon='X')
+            row.prop(props, "sync_enabled", text="Sync", icon='UV_SYNC_SELECT', toggle=True)
 
         # Only what needs attention: a fallback, a skipped layer, something Photoshop did differently
         if ui_ops.sync_status_is_notable(props.ps_sync_status):
-            sync_col.label(text=props.ps_sync_status, icon='INFO')
+            col.label(text=props.ps_sync_status, icon='INFO')
+        if is_already_synced and not props.sync_enabled:
+            col.label(text="Sync paused: Photoshop isn't updated", icon='PAUSE')
 
-        header, body = layout.panel_prop(props, "show_sync_options")
-        header.label(text="Sync Options")
-        if body is not None:
-            col = body.column(align=True)
-            col.enabled = is_valid
-            row = col.row(align=True)
-            row.prop(props, "auto_sync_incoming", text="Sync from PS", icon='UV_SYNC_SELECT' if props.auto_sync_incoming else 'CANCEL')
-            row.prop(props, "auto_refresh_ps", text="Sync to PS", icon='UV_SYNC_SELECT' if props.auto_refresh_ps else 'CANCEL')
-            row = col.row(align=True)
-            sub = row.row(align=True)
-            sub.prop(props, "use_ps_direct_sync", text="Push Directly", icon='LINKED' if props.use_ps_direct_sync else 'UNLINKED')
-            sub.enabled = ps_bridge.is_available()
-            # Independent of the bridge: this just asks Photoshop to open the file.
-            row.prop(props, "open_in_ps_on_connect", text="Open in PS", icon='FILE_TICK' if props.open_in_ps_on_connect else 'CANCEL')
+        if not is_valid or len(props.layer_list) == 0:
+            return
 
-        if not is_valid: return
-        if len(props.layer_list) == 0: return
+        layout.separator(factor=0.5)
+        draw_layers_header(layout, props)
+        paint_mask_ops.draw_stencil_bar(layout, context, props)
+        rows = layer_ops.visible_row_count(props)
+        layout.template_list("BPSD_UL_layers", "", props, "layer_list", props, "list_index",
+                             rows=max(min(rows, 24), 3), maxrows=max(rows, 3), sort_lock=True)
 
-        layout.separator()
-        layout.label(text="Layers", icon ="RENDERLAYERS")
+        if 0 <= props.active_layer_index < len(props.layer_list):
+            draw_layer_panel(layout, props, props.layer_list[props.active_layer_index])
 
-        root_box = layout.box()
-        root_col = root_box.column(align=True)
-
-        layout_stack = [root_col]
-        current_indent = 0
-
-        for i, item in enumerate(props.layer_list):
-
-            if item.indent < current_indent:
-                for _ in range(current_indent - item.indent):
-                    if len(layout_stack) > 1:
-                        layout_stack.pop()
-                current_indent = item.indent
-
-            parent_layout = layout_stack[-1]
-
-            if item.layer_type == "GROUP":
-                box = parent_layout.box()
-                current_layout = box.column(align=True)
-            else:
-                current_layout = parent_layout
-
-            draw_layer_item(current_layout, props, item, i, current_indent)
-
-            if item.layer_type == "GROUP":
-                layout_stack.append(current_layout)
-                current_indent += 1
-
-        if props.active_layer_index >= 0 and props.active_layer_index < len(props.layer_list):
-            draw_layer_panel(layout, props, item)
-
-
-        psd_name = props.active_psd_path.replace("\\", "/")
-        psd_name = psd_name.split("/")[-1]
-        
+        layout.separator(factor=0.5)
+        psd_name = os.path.basename(props.active_psd_path.replace("\\", "/"))
         row_hl = layout.box().row(align=True)
-        row_hl.operator("bpsd.highlight_psd", text=f"{psd_name}", icon='IMAGE_DATA',emboss=False)
-        
-        # Check current state for icon/depress
+        row_hl.operator("bpsd.highlight_psd", text=f"{psd_name}", icon='IMAGE_DATA', emboss=False)
         is_preview = False
-        target_group_name = ui_ops.get_psd_group_name(props.active_psd_path)
-        ng = bpy.data.node_groups.get(target_group_name)
+        ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
         if ng:
-             for node in ng.nodes:
+            for node in ng.nodes:
                 if node.get("bpsd_output_toggle"):
-                    if node.inputs['Factor'].default_value > 0.5:
-                        is_preview = True
+                    is_preview = node.inputs['Factor'].default_value > 0.5
                     break
-
-        icon_toggle = 'SHADING_TEXTURE' if is_preview else 'SHADING_RENDERED'
-        row_hl.operator("bpsd.toggle_output_mode", text="", icon=icon_toggle, depress=is_preview)
-
-
-            
-        layout.separator()
+        row_hl.operator("bpsd.toggle_output_mode", text="",
+                        icon='SHADING_TEXTURE' if is_preview else 'SHADING_RENDERED', depress=is_preview)
 
         row = layout.row(align=True)
         row.operator("bpsd.create_psd_nodes", icon='SHADING_RENDERED', text="Make Nodes")
         row.operator("bpsd.update_psd_nodes", icon='FILE_REFRESH', text="Update Nodes")
-
-        icon_interp = 'ALIASED' if props.use_closest_interpolation else 'ANTIALIASED'
-        row.prop(props, "use_closest_interpolation", text="", icon=icon_interp, toggle=True)
-
-        layout.menu("BPSD_MT_add_adjustment", icon='ADD')
+        row.prop(props, "use_closest_interpolation", text="", toggle=True,
+                 icon='ALIASED' if props.use_closest_interpolation else 'ANTIALIASED')
 
         row = layout.row(align=True)
-
-        row.operator("bpsd.save_all_layers", text="Save", icon='FILE_TICK')
-        row.prop(props, "auto_save_on_image_save", text="", icon='FILE_REFRESH' if props.auto_save_on_image_save else 'FILE_TICK', toggle=True)
-        row.prop(props, "auto_save_on_blend_save", text="", icon='FILE_BLEND' if props.auto_save_on_blend_save else 'FILE', toggle=True)
-
-        # has_dirty_props = False
-        # for item in props.layer_list:
-        #     if item.is_property_dirty:
-        #         has_dirty_props = True
-        #         break
-        
         row.alert = props.ps_is_dirty or props.ps_disk_conflict
-        warn = None
+        row.operator("bpsd.save_all_layers", text="Save", icon='FILE_TICK')
         if props.ps_is_dirty:
-            warn = layout.column()
-            row = warn.row(align=True)
+            row = layout.row(align=True)
             row.alert = True
             row.label(text="Photoshop has unsaved changes!", icon='ERROR')
-
         if props.ps_disk_conflict:
-            warn = layout.column()
-            row = warn.row(align=True)
+            row = layout.row(align=True)
             row.alert = True
             row.label(text="Disk file changed! Save will overwrite.", icon='ERROR')
-            
-
-        layout.separator()
-        
-        # layout.operator("bpsd.debug_rw_test", icon='FILE_REFRESH', text="Debug RW Test")
 
 
 class BPSD_PT_layer_context(bpy.types.Panel):

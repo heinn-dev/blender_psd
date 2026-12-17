@@ -1,17 +1,30 @@
 """Blender side of the layer effects preview: bakes what node_ops composites live for Bevel & Emboss
-(bevel_bake: shading maps) and Drop Shadow (shadow_bake: a matte).
+(bevel_bake: shading maps), Drop Shadow (shadow_bake: a matte), Outer Glow, Inner Shadow, Inner Glow and Stroke
+(matte_bake). Clipped layers and groups have theirs too.
 
 A layer's effects come in parts, each one or two maps over a rectangle of the canvas:
 
-    "in"         bevel highlight + shadow inside the layer's shape        2 channels
-    "out"        the same outside it (Outer Bevel, Emboss, Pillow Emboss) 2 channels
-    "shadow<i>"  the i-th drop shadow's matte                             1 channel
+    "in"           bevel highlight + shadow inside the layer's shape        2 channels
+    "out"          the same outside it (Outer Bevel, Emboss, Pillow Emboss) 2 channels
+    "shadow<i>"    the i-th drop shadow's matte                             1 channel
+    "oglow<i>"     the i-th outer glow's                                    1 channel
+    "ishadow<i>"   the i-th inner shadow's (inside)                         1 channel
+    "iglow<i>"     the i-th inner glow's (inside)                           1 channel
+    "stroke<i>.out", "stroke<i>.in"
+                   the i-th stroke's outside and inside part                1 channel each
+    "shape"        a Pass Through group's shape (its merged alpha x mask),
+                   which node_ops needs and can't build from its nodes      1 channel
+
+A group's effects are computed from its merged result, as Photoshop does: the alpha of its children composited on
+transparency (their opacity, fill, masks and effects included, clipped layers and adjustments adding nothing),
+times its mask, in 8 bits (see `_group_shape`).
 
 Parts live in canvas-sized, Non-Color, channel-packed "pages" ("BPSD Effects <psd> <n>"), RG or BA for a pair,
 any one channel for a matte. EEVEE fails to compile a material that samples more textures than it has slots for
 (snake2.psd, 3 bevels on 22 textures: 33/32), so parts share channels: any parts whose rectangles are apart (by
 a pixel, for bilinear sampling) can. A part must then only be read inside its own rectangle. An "in" part is
-read where the layer's coverage is above 0, which is inside it already; the others are multiplied by a window,
+read where the layer's coverage is above 0, which is inside it already (so are the inner effects' and the
+inside part of a stroke); the others are multiplied by a window,
 a test of the UV against the rectangle (node_ops). Window rectangles are values on nodes, so a part that grows
 or shrinks in place doesn't rebuild the tree.
 
@@ -35,7 +48,7 @@ import bpy
 import numpy as np
 from bpy.app.handlers import persistent
 
-from . import bevel_bake, layer_effects, shadow_bake, ui_ops
+from . import bevel_bake, fx_bake, layer_effects, matte_bake, shadow_bake, ui_ops
 
 # The bevel_ names are kept: pages, trees and nodes in saved .blend files carry them
 PAGE_TAG = "bpsd_bevel_page"
@@ -44,8 +57,10 @@ PACKED_SIG = "bpsd_bevel_packed"     # what its packed copy in the .blend holds
 NODE_TAG = "bpsd_bevel"              # on the page texture nodes
 WINDOW_TAG = "bpsd_fx_window"        # on window nodes: "<layer key>:<part>"
 ASSIGN_KEY = "bpsd_bevel_assign"
-# Layer kinds whose pixels the effects are computed from. Groups would need their merged shape.
-FX_LAYER_TYPES = {'LAYER', 'SMART'}
+# Layer kinds with effects the preview draws: pixel layers from their own pixels, groups from their merged result
+# Adjustment layers' effects follow their mask (none without one), as in Photoshop
+FX_LAYER_TYPES = {'LAYER', 'SMART', 'GROUP', 'ADJUSTMENT'}
+PIXEL_TYPES = {'LAYER', 'SMART'}
 OUTSIDE_STYLES = {"outer_bevel", "emboss", "pillow_emboss"}
 CHANNELS = "RGBA"
 PAIRS = ("RG", "BA")
@@ -54,9 +69,8 @@ PAIRS = ("RG", "BA")
 # --- which effects are drawn ---------------------------------------------------------
 
 def _drawable(item):
-    """The layer's effects if the preview can draw any of them: not on groups (they need the merged shape) or
-    clipped layers (where Photoshop draws those was not measured), not when Photoshop hides them all."""
-    if item.layer_type not in FX_LAYER_TYPES or item.is_clipping_mask:
+    """The layer's effects if the preview can draw any of them: not when Photoshop hides them all."""
+    if item.layer_type not in FX_LAYER_TYPES:
         return None
     effects = item.get_effects()
     if not effects or not effects.get("visible", True):
@@ -78,13 +92,24 @@ def bevel_settings(props, item):
     return None
 
 
-def shadow_settings(props, item):
-    """[(drop shadow, angle, scale)] of the layer's drop shadows, in descriptor order (the first is drawn on
-    top). Decoded by name even when the layer's effects were stored as raw descriptor values."""
+# Effects drawn from a matte: kind -> (effect id prefix, bake module). Ids number each kind in descriptor order.
+MATTE_EFFECTS = {
+    "drop_shadow": ("shadow", shadow_bake),
+    "outer_glow": ("oglow", matte_bake),
+    "inner_shadow": ("ishadow", matte_bake),
+    "inner_glow": ("iglow", matte_bake),
+    "stroke": ("stroke", matte_bake),
+}
+
+
+def matte_settings(props, item, kind):
+    """[(effect, angle, scale)] of the layer's effects of a matte kind, in descriptor order (the first is drawn on
+    top). Decoded by name even when the layer's effects were stored as raw descriptor values. angle is the light
+    angle the effect uses (only shadows have one)."""
     effects = _drawable(item)
     out = []
     for effect in (effects or {}).get("effects", []):
-        if effect.get("kind") != "drop_shadow":
+        if effect.get("kind") != kind:
             continue
         effect = layer_effects.named(effect)
         angle = props.global_light_angle if effect.get("use_global_light", False) else effect.get("angle", 120.0)
@@ -92,14 +117,21 @@ def shadow_settings(props, item):
     return out
 
 
+def shadow_settings(props, item):
+    """matte_settings for the drop shadows."""
+    return matte_settings(props, item, "drop_shadow")
+
+
 def drawn_effects(props, item):
-    """[(effect id, bake module, bake args)] the preview draws for the layer: "bevel", "shadow0", ..."""
+    """[(effect id, bake module, bake args)] the preview draws for the layer: "bevel", "shadow0", "stroke0", ...
+    Bake args start with the effect dict."""
     out = []
     bevel = bevel_settings(props, item)
     if bevel is not None:
         out.append(("bevel", bevel_bake, bevel))
-    for i, shadow in enumerate(shadow_settings(props, item)):
-        out.append((f"shadow{i}", shadow_bake, shadow))
+    for kind, (prefix, module) in MATTE_EFFECTS.items():
+        for i, args in enumerate(matte_settings(props, item, kind)):
+            out.append((f"{prefix}{i}", module, args))
     return out
 
 
@@ -110,7 +142,7 @@ def drawn_effect_dicts(props, item):
         return []
     bevel = bevel_settings(props, item)
     return [e for e in effects.get("effects", [])
-            if (bevel is not None and e == bevel[0]) or e.get("kind") == "drop_shadow"]
+            if (bevel is not None and e == bevel[0]) or e.get("kind") in MATTE_EFFECTS]
 
 
 def has_effects(props, item):
@@ -137,13 +169,15 @@ class _Fx:
 
 class _Layer:
     """A layer's baked effects and its shape as last read (8-bit, rows top to bottom)."""
-    __slots__ = ("q", "digest", "canvas", "fx")
+    __slots__ = ("q", "digest", "canvas", "fx", "shape_rect")
 
-    def __init__(self, q, fx):
+    def __init__(self, q, fx, shape_rect=None):
         self.q = q
         self.digest = f"{zlib.crc32(q):08x}"
         self.canvas = q.shape
         self.fx = fx        # {effect id: _Fx}
+        # A Pass Through group's: where its "shape" part is (q itself, within the rectangle); None for others
+        self.shape_rect = shape_rect
 
 
 # (psd path, layer key) -> _Layer
@@ -162,25 +196,161 @@ def _buffer(name, n):
 
 
 def _shape(props, index, item):
-    """The layer's coverage, rows top to bottom (alpha x enabled mask), or None if its pixels aren't loaded.
+    """The layer's coverage, rows top to bottom (alpha x enabled mask), or None if its pixels aren't loaded. A
+    group's is its merged result (`_group_shape`).
 
-    Safe mid-stroke: it only reads the image the stroke paints into.
+    Safe mid-stroke: it only reads the images (a stroke paints into one of them).
     """
+    if item.layer_type == 'GROUP':
+        return _group_shape(props, index, item)
+    if item.layer_type == 'ADJUSTMENT':
+        # Its shape is its mask. Without one it covers everything, past the canvas too, so it has no edges and
+        # Photoshop draws none of its effects
+        if not (item.has_mask and item.mask_enabled):
+            return None
+        mask = ui_ops.find_loaded_image(props.active_psd_path, index, True, item.layer_id)
+        if mask is None or mask.size[0] == 0:
+            return None
+        w, h = mask.size
+        return _mask(props, index, item, np.ones((h, w), np.float32))
     img = ui_ops.find_loaded_image(props.active_psd_path, index, False, item.layer_id)
     if img is None or img.size[0] == 0:
         return None
     w, h = img.size
     px = _buffer("layer", w * h * 4)
     img.pixels.foreach_get(px)
-    shape = np.array(px[3::4].reshape(h, w)[::-1], dtype=np.float32)
+    return _mask(props, index, item, np.array(px[3::4].reshape(h, w)[::-1], dtype=np.float32))
+
+
+def _mask(props, index, item, shape):
+    """shape times the item's enabled mask, if it has one loaded at shape's size."""
     if item.has_mask and item.mask_enabled:
         mask = ui_ops.find_loaded_image(props.active_psd_path, index, True, item.layer_id)
-        if mask is not None and tuple(mask.size) == (w, h) and not (item.mask_blank and not mask.is_dirty):
+        if mask is not None and tuple(mask.size) == shape.shape[::-1] and not (item.mask_blank and not mask.is_dirty):
+            w, h = mask.size
             # Its own buffer: shape must not be a view of the one the mask is read into
             mpx = _buffer("mask", w * h * 4)
             mask.pixels.foreach_get(mpx)
-            shape *= mpx[0::4].reshape(h, w)[::-1]
+            shape = shape * mpx[0::4].reshape(h, w)[::-1]
     return shape
+
+
+# Group merged alphas computed in this _collect pass, by layer index (a group inside a group with effects is needed
+# by both)
+_merged_memo = {}
+
+
+def _merged(props, index):
+    """Alpha of a group's children composited on transparency, rows top to bottom; None when it has no visible
+    children with pixels loaded."""
+    if index in _merged_memo:
+        return _merged_memo[index]
+    from . import node_ops
+    units = []
+    for i, child in reversed(node_ops.get_immediate_children(props.layer_list, index)):
+        if child.is_clipping_mask and units:
+            continue                        # clipped onto the layer below: adds no coverage
+        units.append((i, child))
+    alpha = None
+    for i, child in units:
+        a = _coverage(props, i, child)
+        if a is None:
+            continue
+        if alpha is None:
+            alpha = np.array(a, dtype=np.float32)
+        else:
+            alpha += a
+            alpha -= a * (alpha - a)        # a + b - ab, b the alpha before
+    _merged_memo[index] = alpha
+    return alpha
+
+
+def _coverage(props, index, item):
+    """What a group's child adds to its merged alpha: its alpha on transparency with its opacity, fill, mask and
+    effects; None for nothing."""
+    from . import node_ops
+    k = node_ops.effective_opacity(item)
+    if k <= 0.0 or item.layer_type not in FX_LAYER_TYPES or item.layer_type == 'ADJUSTMENT':
+        return None                         # hidden, or an adjustment layer (they never add coverage)
+    if item.layer_type == 'GROUP':
+        merged = _merged(props, index)
+        shape = None if merged is None else _mask(props, index, item, merged)
+    else:
+        shape = _shape(props, index, item)
+    if shape is None:
+        return None
+    drawn = drawn_effects(props, item)
+    entry = _cache.get((props.active_psd_path, layer_key(item))) if drawn else None
+    if entry is not None and entry.canvas == shape.shape:
+        cov = _fx_coverage(entry, drawn, shape, node_ops.fill_opacity(item))
+    else:
+        cov = shape * node_ops.fill_opacity(item)
+    return cov * k if k < 1.0 else cov
+
+
+def _fx_coverage(entry, drawn, shape, fill):
+    """Alpha of a layer with its effects (entry's maps) on transparency, before its opacity: node_ops.fx_unit's
+    alpha over an empty backdrop. Each effect part adds its map x opacity; inside the shape the content adds fill;
+    the two sides are mixed by the shape."""
+    outside = np.zeros(shape.shape, np.float32)
+    under = np.zeros(shape.shape, np.float32)
+    inside = []
+
+    def add(acc, rect, m, opacity):
+        if opacity > 0.0:
+            y0, y1, x0, x1 = rect
+            region = acc[y0:y1, x0:x1]
+            m = m * opacity
+            region += m - region * m
+
+    for fx_id, _, args in drawn:
+        b = entry.fx.get(fx_id)
+        if b is None or b.rect is None:
+            continue
+        effect = args[0]
+        kind = effect.get("kind")
+        if fx_id == "bevel":
+            parts = (effect.get("highlight", {}), effect.get("shadow", {}))
+            inside += [(b.rect, m, p.get("opacity", 0.0)) for m, p in zip(b.maps[0:2], parts)]
+            if effect.get("style") in OUTSIDE_STYLES:
+                for m, p in zip(b.maps[2:4], parts):
+                    add(outside, b.rect, m, p.get("opacity", 0.0))
+        elif kind == "stroke":
+            position = effect.get("position", "outside")
+            if position != "inside":
+                add(outside, b.rect, b.maps[0], effect.get("opacity", 0.0))
+            if position != "outside":
+                inside.append((b.rect, b.maps[1], effect.get("opacity", 0.0)))
+        elif kind in INSIDE_KINDS:
+            inside.append((b.rect, b.maps[0], effect.get("opacity", 0.0)))
+        else:
+            add(outside, b.rect, b.maps[0], effect.get("opacity", 0.0))
+            if kind == "drop_shadow" and not effect.get("knocks_out", True):
+                add(under, b.rect, b.maps[0], effect.get("opacity", 0.0))
+    under += fill - under * fill
+    for rect, m, opacity in inside:
+        add(under, rect, m, opacity)
+    # (1 - shape) outside + shape inside
+    under -= outside
+    under *= shape
+    under += outside
+    return under
+
+
+def _group_shape(props, index, item):
+    """A group's shape for its effects: its merged alpha times its mask, in 8-bit steps like Photoshop's (a
+    faint child shadow that rounds to 0 doesn't grow the group's stroke)."""
+    merged = _merged(props, index)
+    if merged is None:
+        return None
+    return _quantize(_mask(props, index, item, merged)).astype(np.float32) / 255.0
+
+
+def _needs_shape_part(props, index, item):
+    """Whether node_ops draws the group as Pass Through, which needs its shape from the pages."""
+    from . import node_ops
+    return item.layer_type == 'GROUP' and not node_ops.is_isolated(
+        item, node_ops.has_clipped_layers(props.layer_list, index))
 
 
 def _quantize(shape):
@@ -201,8 +371,10 @@ def _baked(props, index, item, drawn, reread, live=False):
     ck = (props.active_psd_path, layer_key(item))
     hit = _cache.get(ck)
     wanted = {fx_id: (module, args, _settings_digest(args)) for fx_id, module, args in drawn}
+    needs_shape = _needs_shape_part(props, index, item)
     same_settings = (hit is not None and set(hit.fx) == set(wanted)
-                     and all(hit.fx[k].settings == wanted[k][2] for k in wanted))
+                     and all(hit.fx[k].settings == wanted[k][2] for k in wanted)
+                     and (hit.shape_rect is not None) == needs_shape)
     if same_settings and not reread:
         return hit
     if live and not reread:
@@ -212,6 +384,12 @@ def _baked(props, index, item, drawn, reread, live=False):
     if shape is None:
         return None
     q = _quantize(shape)
+    shape_rect = None
+    if needs_shape:
+        rows, cols = q.any(axis=1), q.any(axis=0)
+        shape_rect = (*fx_bake.span(rows), *fx_bake.span(cols)) if rows.any() else (0, 1, 0, 1)
+        if live and hit is not None and hit.shape_rect is not None and hit.canvas == q.shape:
+            shape_rect = fx_bake.union(shape_rect, hit.shape_rect)
     same_canvas = hit is not None and hit.canvas == q.shape
     changed = (q != hit.q) if same_canvas else None
     any_changed = changed is not None and bool(changed.any())
@@ -233,31 +411,39 @@ def _baked(props, index, item, drawn, reread, live=False):
             rect, maps = module.bake_crop(shape, *args)
             done.append(fx_id)
         fx[fx_id] = _Fx(settings, rect, maps, fitted=not live)
-    if same_settings and not any_changed and all(fx[k] is hit.fx[k] for k in fx):
+    if same_settings and not any_changed and all(fx[k] is hit.fx[k] for k in fx) and shape_rect == hit.shape_rect:
         return hit
     dt = time.perf_counter() - t0
     if done and (not live or dt > 0.05):
         how = f"Updated ({int(changed.sum())} px changed)" if any_changed else "Baked"
         print(f"BPSD: {how} the effects ({', '.join(done)}) of '{item.name}' in {dt:.3f}s")
-    entry = _Layer(q, fx)
+    entry = _Layer(q, fx, shape_rect)
     _cache[ck] = entry
     return entry
 
 
 def _collect(props, reread, live=False):
-    """([(item, layer entry, drawn)], keys of the layers whose entry changed)."""
+    """([(item, layer entry, drawn)], keys of the layers whose entry changed).
+
+    Bottom to top, so a group's children are baked before it: their effects are part of its shape."""
     entries, changed = [], set()
-    for i, item in enumerate(props.layer_list):
-        drawn = drawn_effects(props, item)
-        if not drawn:
-            continue
-        key = layer_key(item)
-        before = _cache.get((props.active_psd_path, key))
-        baked = _baked(props, i, item, drawn, reread is None or i in reread, live)
-        if baked is not before:
-            changed.add(key)
-        if baked is not None:
-            entries.append((item, baked, drawn))
+    _merged_memo.clear()
+    try:
+        for i in range(len(props.layer_list) - 1, -1, -1):
+            item = props.layer_list[i]
+            drawn = drawn_effects(props, item)
+            if not drawn:
+                continue
+            key = layer_key(item)
+            before = _cache.get((props.active_psd_path, key))
+            baked = _baked(props, i, item, drawn, reread is None or i in reread, live)
+            if baked is not before:
+                changed.add(key)
+            if baked is not None:
+                entries.append((item, baked, drawn))
+    finally:
+        _merged_memo.clear()
+    entries.reverse()
     return entries, changed
 
 
@@ -286,19 +472,33 @@ def page_name(props, page):
     return f"BPSD Effects {os.path.basename(props.active_psd_path)} {page + 1}"
 
 
+# Matte kinds only seen inside the layer's coverage: their parts need no window
+INSIDE_KINDS = {"inner_shadow", "inner_glow"}
+
+
 def _parts(drawn, entry):
-    """[(part, maps, windowed)] of a layer's baked effects."""
+    """[(part, effect id, rect, maps, windowed)] of a layer's baked effects (effect id None for the shape)."""
     out = []
+    if entry.shape_rect is not None:
+        y0, y1, x0, x1 = entry.shape_rect
+        out.append(("shape", None, entry.shape_rect, [entry.q[y0:y1, x0:x1].astype(np.float32) / 255.0], True))
     for fx_id, _, args in drawn:
         b = entry.fx.get(fx_id)
         if b is None or b.rect is None:
             continue
+        kind = args[0].get("kind")
         if fx_id == "bevel":
-            out.append(("in", b.rect, b.maps[0:2], False))
+            out.append(("in", fx_id, b.rect, b.maps[0:2], False))
             if args[0].get("style") in OUTSIDE_STYLES:
-                out.append(("out", b.rect, b.maps[2:4], True))
+                out.append(("out", fx_id, b.rect, b.maps[2:4], True))
+        elif kind == "stroke":
+            position = args[0].get("position", "outside")
+            if position != "inside":
+                out.append((f"{fx_id}.out", fx_id, b.rect, b.maps[0:1], True))
+            if position != "outside":
+                out.append((f"{fx_id}.in", fx_id, b.rect, b.maps[1:2], False))
         else:
-            out.append((fx_id, b.rect, b.maps[0:1], True))
+            out.append((fx_id, fx_id, b.rect, b.maps[0:1], kind not in INSIDE_KINDS))
     return out
 
 
@@ -322,13 +522,13 @@ def _layout(props, entries):
     for item, entry, drawn in entries:
         key = layer_key(item)
         H, W = entry.canvas
-        for part, rect, maps, windowed in _parts(drawn, entry):
+        for part, fx_id, rect, maps, windowed in _parts(drawn, entry):
             p, chans = _place(pages, rect, len(maps))
             L.assign.setdefault(key, {})[part] = [page_name(props, p), chans]
             if windowed:
                 y0, y1, x0, x1 = rect
                 L.windows.setdefault(key, {})[part] = [x0 / W, 1.0 - y1 / H, x1 / W, 1.0 - y0 / H]
-            settings = entry.fx["bevel" if part in ("in", "out") else part].settings
+            settings = entry.fx[fx_id].settings if fx_id is not None else "shape"
             L.contents.setdefault(p, []).append(
                 (chans, rect, maps, f"{key}:{part}:{entry.digest}:{settings}", entry.canvas, key))
     return L
@@ -534,9 +734,29 @@ def _paint_images(context):
     return names, painting
 
 
+def _dependents(props):
+    """{layer index: indices of the layers whose previewed effects change when its pixels or mask do}: itself if
+    it has effects, and every group above it that has (their shape is the merged result). Only layers with any."""
+    out, ancestors = {}, []         # ancestors: (indent, index, has effects) of the groups above
+    for i, item in enumerate(props.layer_list):
+        while ancestors and ancestors[-1][0] >= item.indent:
+            ancestors.pop()
+        fx = bool(item.effects) and item.layer_type in FX_LAYER_TYPES and has_effects(props, item)
+        deps = {j for _, j, has in ancestors if has}
+        if fx:
+            deps.add(i)
+        if deps:
+            out[i] = deps
+        if item.layer_type == 'GROUP':
+            ancestors.append((item.indent, i, fx))
+    return out
+
+
 def _paint_targets(props, names):
-    """Indices of the layers with previewed effects whose image or mask is one of the named images."""
+    """Indices of the layers with previewed effects that depend on one of the named images (a layer's colour or
+    mask): see `_dependents`."""
     out = set()
+    deps = None
     for name in names:
         img = bpy.data.images.get(name)
         if img is None or img.get("psd_path") != props.active_psd_path or img.get("bpsd_is_temp"):
@@ -547,8 +767,10 @@ def _paint_targets(props, names):
             index = next((i for i, item in enumerate(props.layer_list) if item.layer_id == layer_id), None)
         elif 0 <= img.get("psd_layer_index", -1) < len(props.layer_list):
             index = img["psd_layer_index"]
-        if index is not None and has_effects(props, props.layer_list[index]):
-            out.add(index)
+        if index is not None:
+            if deps is None:
+                deps = _dependents(props)
+            out |= deps.get(index, set())
     return out
 
 
@@ -600,9 +822,10 @@ def _watch():
         _W.stroke = False
         candidates |= _W.targets
         if not _W.targets:
-            # Painted something the watcher couldn't name: any layer with effects and unsaved paint
-            candidates |= {i for i, item in enumerate(props.layer_list)
-                           if item.layer_type in FX_LAYER_TYPES and item.effects and _layer_dirty(props, i)}
+            # Painted something the watcher couldn't name: the effects that depend on a layer with unsaved paint
+            for i, deps in _dependents(props).items():
+                if _layer_dirty(props, i):
+                    candidates |= deps
         _W.targets = set()
         _W.last_probe = now
 
@@ -618,15 +841,14 @@ def _watch():
         op = _last_operator_pointer(wm)
         op_changed = op != _W.last_op
         _W.last_op = op
-        for i, item in enumerate(props.layer_list):
-            if item.layer_type not in FX_LAYER_TYPES or not item.effects:
-                continue
+        for i, deps in _dependents(props).items():
+            item = props.layer_list[i]
             for is_mask in (False, True):
                 img = ui_ops.find_loaded_image(props.active_psd_path, i, is_mask, item.layer_id)
                 if img is None:
                     continue
                 if _dirty.get(img.name) != img.is_dirty or (op_changed and img.is_dirty):
-                    candidates.add(i)
+                    candidates |= deps
                 _dirty[img.name] = img.is_dirty
 
     if _check_all[0]:

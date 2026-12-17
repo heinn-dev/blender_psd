@@ -355,6 +355,27 @@ function bpsdSetSelection(toAll) {
 
 function bpsdClearSelection() { executeAction(cTID("Dlt "), undefined, DialogModes.NO); }
 
+/*
+ * Photoshop refuses to Clear or Fill a hidden layer ("The command Delete is
+ * not currently available"), and Blender may well paint one (hidden in the
+ * PSD, shown by a Blender override). Show it for the edit, hide it again; it
+ * all lands in the job's single history step.
+ */
+function bpsdEditPixels(layer, edit) {
+    var hidden = false;
+    try { hidden = !layer.visible; } catch (e) {}
+    if (hidden) layer.visible = true;
+    try {
+        edit();
+    } finally {
+        // Never leave the document with everything selected, whatever threw
+        try { bpsdSetSelection(false); } catch (e) {}
+        if (hidden) {
+            try { layer.visible = false; } catch (e) {}
+        }
+    }
+}
+
 function bpsdHasMask(layer) {
     try {
         var r = new ActionReference();
@@ -488,6 +509,54 @@ function bpsdApplyPosterize(layer, p) {
     executeAction(sid("set"), desc, DialogModes.NO);
 }
 
+/*
+ * Set the levels of a levels layer. lv is { master: record, channels: [record, ...] } with records
+ * [input black, input white, output black, output white, gamma] (see psd_engine._levels_settings).
+ * The composite and all three colour channels are always set, so none keeps an older value.
+ */
+function bpsdApplyLevels(layer, lv) {
+    var DEFAULT = [0, 255, 0, 255, 1.0];
+    function clampInt(v, lo, hi) { return Math.max(lo, Math.min(hi, Math.round(Number(v)))); }
+    function adjustment(channel, r) {
+        r = r || DEFAULT;
+        var a = new ActionDescriptor();
+        var cref = new ActionReference();
+        cref.putEnumerated(sid("channel"), sid("channel"), sid(channel));
+        a.putReference(sid("channel"), cref);
+        var black = clampInt(r[0], 0, 253), white = clampInt(r[1], black + 2, 255);
+        var input = new ActionList();
+        input.putInteger(black);
+        input.putInteger(white);
+        a.putList(sid("input"), input);
+        a.putDouble(sid("gamma"), Math.max(0.1, Math.min(9.99, Number(r[4]))));
+        var output = new ActionList();
+        output.putInteger(clampInt(r[2], 0, 255));
+        output.putInteger(clampInt(r[3], 0, 255));
+        a.putList(sid("output"), output);
+        return a;
+    }
+
+    bpsdSelectLayer(layer);
+    var channels = lv.channels || [];
+    var list = new ActionList();
+    list.putObject(sid("levelsAdjustment"), adjustment("composite", lv.master));
+    var names = ["red", "green", "blue"];
+    for (var i = 0; i < names.length; i++) {
+        // Grayscale documents keep one record for all channels
+        list.putObject(sid("levelsAdjustment"), adjustment(names[i], channels.length < 3 ? channels[0] : channels[i]));
+    }
+    var levels = new ActionDescriptor();
+    levels.putEnumerated(sid("presetKind"), sid("presetKindType"), sid("presetKindCustom"));
+    levels.putList(sid("adjustment"), list);
+
+    var ref = new ActionReference();
+    ref.putEnumerated(sid("adjustmentLayer"), sid("ordinal"), sid("targetEnum"));
+    var desc = new ActionDescriptor();
+    desc.putReference(sid("null"), ref);
+    desc.putObject(sid("to"), sid("levels"), levels);
+    executeAction(sid("set"), desc, DialogModes.NO);
+}
+
 function bpsdApplyGradient(layer, g) {
     bpsdSelectLayer(layer);
     var before = bpsdGradientMapInfo();
@@ -534,7 +603,7 @@ function bpsdSetGradientCurve(layer, c) {
  * and Blender carries it as 0..1, so the value round-trips stably through *100.
  */
 function bpsdPlanProps(layer, spec) {
-    var plan = { blend: null, opacity: null };
+    var plan = { blend: null, opacity: null, visible: null };
 
     if (spec.blend_mode) {
         var mode = bpsdBlendMode(spec.blend_mode);
@@ -562,6 +631,14 @@ function bpsdPlanProps(layer, spec) {
         }
     }
 
+    if (spec.visible !== undefined && spec.visible !== null) {
+        try {
+            if (layer.visible !== spec.visible) plan.visible = spec.visible;
+        } catch (e) {
+            bpsdErrors.push(layer.name + " visibility: " + e);
+        }
+    }
+
     return plan;
 }
 
@@ -579,6 +656,20 @@ function bpsdPlanLayer(spec) {
     var clear = false;
     var gradient = false;
     var posterize = false;
+    var levels = false;
+
+    if (spec.levels) {
+        if (layer.kind !== LayerKind.LEVELS) {
+            bpsdErrors.push(layer.name + ": not a levels layer");
+            return null;
+        }
+        if (bpsdDoc.mode !== DocumentMode.RGB) {
+            // The colour channels have other names there; the legacy path writes any mode
+            bpsdErrors.push(layer.name + ": levels are only pushed for RGB documents");
+            return null;
+        }
+        levels = true;
+    }
 
     if (spec.posterize) {
         if (layer.kind !== LayerKind.POSTERIZE) {
@@ -622,11 +713,12 @@ function bpsdPlanLayer(spec) {
         }
     }
 
-    if (!fill && !clear && !gradient && !posterize && props.blend === null && props.opacity === null) return null;
+    if (!fill && !clear && !gradient && !posterize && !levels && props.blend === null && props.opacity === null
+            && props.visible === null) return null;
 
     return {
         spec: spec, layer: layer, how: resolved.how,
-        props: props, fill: fill, clear: clear, gradient: gradient, posterize: posterize
+        props: props, fill: fill, clear: clear, gradient: gradient, posterize: posterize, levels: levels
     };
 }
 
@@ -641,11 +733,18 @@ function bpsdApplyOne(item) {
     var t = bpsdNow();
     if (item.props.blend !== null) layer.blendMode = item.props.blend;
     if (item.props.opacity !== null) layer.opacity = item.props.opacity;
+    // Before any pixel edit: bpsdEditPixels shows a hidden layer for the edit and hides it again after
+    if (item.props.visible !== null) layer.visible = item.props.visible;
     t = bpsdMark("props", t);
 
     if (item.posterize) {
         bpsdApplyPosterize(layer, spec.posterize);
         t = bpsdMark("posterize", t);
+    }
+
+    if (item.levels) {
+        bpsdApplyLevels(layer, spec.levels);
+        t = bpsdMark("levels", t);
     }
 
     if (item.gradient) {
@@ -683,10 +782,11 @@ function bpsdApplyOne(item) {
     t = bpsdMark("unlock", t);
 
     if (item.clear) {
-        bpsdSelectComposite();
-        bpsdSetSelection(true);
-        bpsdClearSelection();
-        bpsdSetSelection(false);
+        bpsdEditPixels(layer, function () {
+            bpsdSelectComposite();
+            bpsdSetSelection(true);
+            bpsdClearSelection();
+        });
         bpsdMark("clear", t);
 
         bpsdApplied.push({
@@ -697,25 +797,27 @@ function bpsdApplyOne(item) {
     }
 
     if (spec.is_mask) {
-        bpsdSelectMaskChannel();
-        bpsdSetSelection(true);
-        t = bpsdMark("select", t);
-        // A mask has no alpha, so the opaque pattern overwrites it outright.
-        bpsdFillPattern(item.pattern);
-        t = bpsdMark("fill", t);
-        bpsdSetSelection(false);
+        bpsdEditPixels(layer, function () {
+            bpsdSelectMaskChannel();
+            bpsdSetSelection(true);
+            t = bpsdMark("select", t);
+            // A mask has no alpha, so the opaque pattern overwrites it outright.
+            bpsdFillPattern(item.pattern);
+            t = bpsdMark("fill", t);
+        });
         bpsdSelectComposite();
         t = bpsdMark("deselect", t);
     } else {
-        // Target pixels, not the mask, or Clear would wipe the mask instead.
-        bpsdSelectComposite();
-        bpsdSetSelection(true);
-        t = bpsdMark("select", t);
-        bpsdClearSelection();
-        t = bpsdMark("clear", t);
-        bpsdFillPattern(item.pattern);
-        t = bpsdMark("fill", t);
-        bpsdSetSelection(false);
+        bpsdEditPixels(layer, function () {
+            // Target pixels, not the mask, or Clear would wipe the mask instead.
+            bpsdSelectComposite();
+            bpsdSetSelection(true);
+            t = bpsdMark("select", t);
+            bpsdClearSelection();
+            t = bpsdMark("clear", t);
+            bpsdFillPattern(item.pattern);
+            t = bpsdMark("fill", t);
+        });
         t = bpsdMark("deselect", t);
     }
 
@@ -759,6 +861,25 @@ function bpsdApplyAll() {
             bpsdErrors.push((item.layer.name || "?") + ": " + e);
         }
         bpsdDeletePattern(item);
+    }
+}
+
+/*
+ * A failed job falls back to Blender writing the whole PSD, so what it did
+ * apply must not stay behind as an unsaved edit: Photoshop would hold a
+ * document that is neither the file nor what Blender writes, and the refresh
+ * after the fallback is refused for unsaved documents. Photoshop keeps a
+ * document dirty after stepping back in history, so a document that was clean
+ * goes back to its file (Revert); one with the user's unsaved work only steps
+ * back past the job's history state.
+ */
+function bpsdRollBack(startState) {
+    try {
+        app.activeDocument = bpsdDoc;
+        if (!bpsdWasDirty) executeAction(cTID("Rvrt"), undefined, DialogModes.NO);
+        else bpsdDoc.activeHistoryState = startState;
+    } catch (e) {
+        bpsdErrors.push("could not undo the partial sync: " + e);
     }
 }
 
@@ -823,10 +944,12 @@ function bpsdMain() {
 
         if (bpsdPlanned.length > 0) {
             var tApply = bpsdNow();
+            var startState = bpsdDoc.activeHistoryState;
             try {
                 bpsdDoc.suspendHistory("BlenderPSD Sync", "bpsdApplyAll()");
             } finally {
                 bpsdDeleteAllPatterns();
+                if (bpsdErrors.length > 0) bpsdRollBack(startState);
             }
             bpsdTimings.apply_ms = bpsdNow() - tApply;
         }

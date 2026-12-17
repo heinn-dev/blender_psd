@@ -5,11 +5,14 @@ the descriptor's to_json form. `read()` turns it into plain settings:
 
     {"visible": bool,           # False when Photoshop's "Hide All Effects" is on for the layer
      "scale": float,            # Layer Style > Scale Effects, 1.0 = 100%
-     "effects": [{"kind": "bevel_emboss", ...}, ...]}
+     "effects": [{"kind": "bevel_emboss", ...}, ...],
+     "listing": [{"kind", "key", "index", "enabled", "summary"}, ...]}
 
-Only effects that are switched on are listed, in descriptor order. Bevel & Emboss and Drop Shadow get named
-fields (`_bevel_emboss`, `_drop_shadow`); every other kind keeps its plain descriptor values under "raw" until the
-preview draws it. Effects stored by an older version may still carry only "raw": `named()` decodes those.
+"effects" holds the effects that are switched on, in descriptor order; "listing" every effect of the style, on or
+off, with its descriptor key and index for switching it (psd_engine.set_effect_enabled). None when the layer has
+no effect at all. The kinds the preview draws (Bevel & Emboss,
+Drop Shadow, Inner Shadow, Outer and Inner Glow, Stroke) get named fields (`_NAMED`); every other kind keeps its
+plain descriptor values under "raw" until the preview draws it. Effects stored by an older version may still carry only "raw": `named()` decodes those.
 Percentages become 0..1, colours sRGB 0..1, curves lists of [x, y] in 0..1 (plus a "corners" list of the
 indices that are corner points), blend modes the addon's names (node_ops._MODES).
 
@@ -61,6 +64,9 @@ BLEND_MODES = {
 BEVEL_STYLES = {"OtrB": "outer_bevel", "InrB": "inner_bevel", "Embs": "emboss", "PlEb": "pillow_emboss",
                 "strokeEmboss": "stroke_emboss"}
 BEVEL_TECHNIQUES = {"SfBL": "smooth", "PrBL": "chisel_hard", "Slmt": "chisel_soft"}
+GLOW_TECHNIQUES = {"SfBL": "softer", "PrBL": "precise"}
+STROKE_POSITIONS = {"OutF": "outside", "InsF": "inside", "CtrF": "center"}
+STROKE_FILLS = {"SClr": "color", "GrFl": "gradient", "Ptrn": "pattern"}
 
 STYLE_LABELS = {"outer_bevel": "Outer Bevel", "inner_bevel": "Inner Bevel", "emboss": "Emboss",
                 "pillow_emboss": "Pillow Emboss", "stroke_emboss": "Stroke Emboss"}
@@ -184,7 +190,60 @@ def _drop_shadow(d):
     }
 
 
-_NAMED = {"bevel_emboss": _bevel_emboss, "drop_shadow": _drop_shadow}
+def _inner_shadow(d):
+    return {
+        "mode": blend_mode(d.get("Md", "Mltp")),
+        "color": color(d.get("Clr")) or [0.0, 0.0, 0.0],
+        "opacity": _percent(d, "Opct", 75.0),
+        "use_global_light": bool(d.get("uglg", False)),
+        "angle": _num(d, "lagl", DEFAULT_GLOBAL_ANGLE),
+        "distance": _num(d, "Dstn", 5.0),
+        # 'Ckmt' is the dialog's Choke here
+        "choke": _percent(d, "Ckmt", 0.0),
+        "size": _num(d, "blur", 5.0),
+        "noise": _percent(d, "Nose", 0.0),
+        "contour": curve(d.get("TrnS")),
+        "antialias": bool(d.get("AntA", False)),
+    }
+
+
+def _glow(d, inner):
+    glow = {
+        "mode": blend_mode(d.get("Md", "Scrn")),
+        "color": color(d.get("Clr")) or [1.0, 1.0, 1.0],
+        # A gradient glow: not decoded, the preview draws the colour
+        "gradient": isinstance(d.get("Grad"), dict) and "Clr" not in d,
+        "opacity": _percent(d, "Opct", 75.0),
+        "technique": GLOW_TECHNIQUES.get(d.get("GlwT"), "softer"),
+        # 'Ckmt' is the dialog's Spread on an outer glow, its Choke on an inner one
+        ("choke" if inner else "spread"): _percent(d, "Ckmt", 0.0),
+        "size": _num(d, "blur", 5.0),
+        "range": _percent(d, "Inpr", 50.0),
+        "jitter": _percent(d, "ShdN", 0.0),
+        "noise": _percent(d, "Nose", 0.0),
+        "contour": curve(d.get("TrnS")),
+        "antialias": bool(d.get("AntA", False)),
+    }
+    if inner:
+        glow["source"] = "center" if d.get("glwS") == "SrcC" else "edge"
+    return glow
+
+
+def _stroke(d):
+    return {
+        "position": STROKE_POSITIONS.get(d.get("Styl"), "outside"),
+        "fill_type": STROKE_FILLS.get(d.get("PntT"), "color"),
+        "mode": blend_mode(d.get("Md", "Nrml")),
+        "opacity": _percent(d, "Opct", 100.0),
+        "size": _num(d, "Sz", 3.0),
+        "color": color(d.get("Clr")) or [0.0, 0.0, 0.0],
+        "overprint": bool(d.get("overprint", False)),
+    }
+
+
+_NAMED = {"bevel_emboss": _bevel_emboss, "drop_shadow": _drop_shadow, "inner_shadow": _inner_shadow,
+          "outer_glow": lambda d: _glow(d, inner=False), "inner_glow": lambda d: _glow(d, inner=True),
+          "stroke": _stroke}
 
 
 def _effect(kind, d):
@@ -210,22 +269,31 @@ def decode(effects_json):
     root = plain(json.loads(effects_json))
     if not isinstance(root, dict):
         return None
-    effects = []
+    effects, listing = [], []
     for key, value in root.items():
         kind = EFFECT_KEYS.get(key)
         if kind is None:
             continue
-        for d in (value if isinstance(value, list) else [value]):
-            # 'enab' is the effect's own eye in the Layers panel; 'present' is False for an instance that was
-            # never added (Photoshop lists every kind)
-            if isinstance(d, dict) and d.get("enab", False) and d.get("present", True):
-                effects.append(_effect(kind, d))
-    if not effects:
+        for index, d in enumerate(value if isinstance(value, list) else [value]):
+            # 'present' is False for an instance that was never added (Photoshop lists every kind)
+            if not isinstance(d, dict) or not d.get("present", True):
+                continue
+            effect = _effect(kind, d)
+            # 'enab' is the effect's own eye in the Layers panel
+            enabled = bool(d.get("enab", False))
+            listing.append({"kind": kind, "key": key, "index": index, "enabled": enabled, "summary": summary(effect)})
+            if enabled:
+                effects.append(effect)
+    if not listing:
         return None
     return {
         "visible": bool(root.get("masterFXSwitch", True)),
         "scale": _percent(root, "Scl"),
+        # the switched on effects, in their settings
         "effects": effects,
+        # every effect of the style, switched on or not, for the sidebar: kind, its descriptor key and index (for
+        # Layer.set_effect_enabled), enabled and a one line summary
+        "listing": listing,
     }
 
 
@@ -249,6 +317,14 @@ def summary(effect):
     if effect.get("kind") == "bevel_emboss":
         return (f"{label}: {STYLE_LABELS.get(effect['style'], effect['style'])}, "
                 f"{TECHNIQUE_LABELS.get(effect['technique'], effect['technique'])}, {effect['size']:g} px")
+    if effect.get("kind") == "inner_shadow":
+        return (f"{label}: {effect['size']:g} px, {effect['distance']:g} px away, "
+                f"{round(effect['opacity'] * 100)}%")
+    if effect.get("kind") in ("outer_glow", "inner_glow"):
+        source = f"{effect['source']}, " if effect.get("kind") == "inner_glow" else ""
+        return f"{label}: {source}{effect['size']:g} px, {round(effect['opacity'] * 100)}%"
+    if effect.get("kind") == "stroke":
+        return f"{label}: {effect['size']:g} px {effect['position']}, {round(effect['opacity'] * 100)}%"
     return label
 
 

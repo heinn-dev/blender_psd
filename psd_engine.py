@@ -23,6 +23,19 @@ _HUE_SAT_LAYERS = _layer_classes("HueSaturationLayer")
 _CURVES_LAYERS = _layer_classes("CurvesLayer")
 _GRADIENT_MAP_LAYERS = _layer_classes("GradientMapLayer")
 _POSTERIZE_LAYERS = _layer_classes("PosterizeLayer")
+_LEVELS_LAYERS = _layer_classes("LevelsLayer")
+
+# One channel's levels: [input black, input white, output black, output white, gamma], 0-255 whatever the bit depth
+DEFAULT_LEVELS_RECORD = [0, 255, 0, 255, 1.0]
+
+
+def _levels_settings(layer):
+    """{"master": record, "channels": [record per colour channel]} of a LevelsLayer, records as
+    DEFAULT_LEVELS_RECORD. Photoshop applies the channels first, then master."""
+    def record(r):
+        return [int(r.input_floor), int(r.input_ceiling), int(r.output_floor), int(r.output_ceiling),
+                round(float(r.gamma), 2)]
+    return {"master": record(layer.master), "channels": [record(c) for c in layer.channels]}
 
 
 def _hue_sat_settings(layer):
@@ -133,6 +146,39 @@ def write_posterize(layer, settings):
     layer.levels = levels
 
 
+def levels_record_error(record):
+    """Why Photoshop would refuse a levels record (DEFAULT_LEVELS_RECORD format), or None when it's valid."""
+    try:
+        i0, i1, o0, o1, g = record
+    except (TypeError, ValueError):
+        return f"expected [input black, input white, output black, output white, gamma], got {record!r}"
+    if not (0 <= i0 <= 253 and 2 <= i1 <= 255 and i1 - i0 >= 2):
+        return f"input levels {i0}-{i1}: black must be 0-253 and at least 2 below white"
+    if not (0 <= o0 <= 255 and 0 <= o1 <= 255):
+        return f"output levels {o0}-{o1} must be 0-255"
+    if not 0.1 <= round(g, 2) <= 9.99:
+        return f"gamma {g} must be 0.1-9.99"
+    return None
+
+
+def write_levels(layer, settings):
+    """Apply {"master": record, "channels": [record, ...]} (see _levels_settings) to a LevelsLayer. Raises
+    ValueError for values Photoshop refuses."""
+    records = [settings.get("master", DEFAULT_LEVELS_RECORD)] + list(settings.get("channels", []))
+    for r in records:
+        error = levels_record_error(r)
+        if error:
+            raise ValueError(error)
+
+    def record(r):
+        return psapi.LevelsRecord(int(r[0]), int(r[1]), int(r[2]), int(r[3]), float(r[4]))
+    try:
+        layer.master = record(records[0])
+        layer.channels = [record(r) for r in records[1:]]
+    except (AttributeError, TypeError) as e:    # photoshopapi before 0.9.6 can only read levels layers
+        raise RuntimeError("this photoshopapi version can't write levels") from e
+
+
 def _new_adjustment(psd_path, make_layer, above_layer_id, above_layer_path):
     """Create a layer with make_layer(bits) and write the PSD. Returns the new layer's id, unique in the file.
 
@@ -178,6 +224,20 @@ def add_posterize(psd_path, levels=4, layer_name="Posterize", above_layer_id=0, 
     return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
 
 
+def add_levels(psd_path, settings=None, layer_name="Levels", above_layer_id=0, above_layer_path=""):
+    """Add a levels layer (unchanged levels unless settings are given), see _new_adjustment."""
+    def make(bits):
+        layer_class = getattr(psapi, f"LevelsLayer_{bits}")
+        try:
+            layer = layer_class(layer_name=layer_name)
+        except TypeError as e:          # photoshopapi before 0.9.6 can only read levels layers
+            raise RuntimeError("this photoshopapi version can't create levels layers") from e
+        if settings:
+            write_levels(layer, settings)
+        return layer
+    return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
+
+
 def _adjustment_info(layer):
     """(adjustment type name, decoded settings or None) of an adjustment layer."""
     kind = str(getattr(layer, 'adjustment_type', '')).rpartition('.')[2]
@@ -189,6 +249,8 @@ def _adjustment_info(layer):
         return kind, _gradient_map_settings(layer)
     if isinstance(layer, _POSTERIZE_LAYERS):
         return kind, {"levels": int(layer.levels)}
+    if isinstance(layer, _LEVELS_LAYERS):
+        return kind, _levels_settings(layer)
     return kind, None
 
 
@@ -261,8 +323,6 @@ def read_file(path):
                 layer_type = "UNKNOWN"
                 layer_name = "UNKNOWN"
 
-            print(layer.blend_mode)
-
             node = {
                 "name": layer_name,
                 "path": index_path,
@@ -282,6 +342,8 @@ def read_file(path):
                 "adjustment_type": adjustment_type,
                 "adjustment_data": adjustment_data,
                 "gradient_curve": gradient_curve,
+                # Photoshop's open / closed state of a group in the Layers panel
+                "is_collapsed": bool(is_group and getattr(layer, "is_collapsed", False)),
                 "children": []
             }
 
@@ -619,11 +681,14 @@ def _write_color_channels(layer, pixels, canvas_w, canvas_h):
         print(f"BPSD Write Union Error: {e}")
         return False
 
-def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None, posterize=None):
+def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None, posterize=None, levels=None, visible=None):
     layer = get_layer(layered_file, layer_id, layer_path)
     if not layer:
         print(f"Can't save {layer_path} (ID: {layer_id}) ?")
         return False
+
+    if visible is not None:
+        layer.is_visible = bool(visible)
 
     if gradient is not None:
         # Raised, not returned, so write_all_layers abandons the whole batch and the edit stays unsaved
@@ -643,6 +708,14 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
             write_posterize(layer, posterize)
         except Exception as e:
             raise ValueError(f"Could not write the posterize levels of '{layer.name}': {e}") from e
+
+    if levels is not None:
+        if not isinstance(layer, _LEVELS_LAYERS):
+            raise ValueError(f"Can't write levels to '{layer.name}', it is not a levels layer")
+        try:
+            write_levels(layer, levels)
+        except Exception as e:
+            raise ValueError(f"Could not write the levels of '{layer.name}': {e}") from e
 
     if blend_mode:
         # euuoghghghh
@@ -735,7 +808,9 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
                                    opacity=data.get('opacity'),
                                    gradient=data.get('gradient'),
                                    gradient_curve=data.get('gradient_curve'),
-                                   posterize=data.get('posterize')):
+                                   posterize=data.get('posterize'),
+                                   levels=data.get('levels'),
+                                   visible=data.get('visible')):
                 count += 1
 
         if count > 0:
@@ -758,28 +833,25 @@ def write_layer(psd_path, layer_path, blender_pixels, width, height, is_mask=Fal
     }
     return write_all_layers(psd_path, [update], width, height)
 
-def create_psd(path, width, height):
-    try:
-        color_mode = psapi.enum.ColorMode.rgb
-        document = psapi.LayeredFile_8bit(color_mode, width, height)
+def create_psd(path, width, height, bits="8bit", fill="TRANSPARENT"):
+    """Write a new RGB PSD with one layer, "Layer 1": transparent, or filled with fill "WHITE" / "BLACK".
 
-        img_data = np.zeros((3, height, width), np.uint8)
-        img_data[0] = 255
-        img_data[1] = 255
-        img_data[2] = 255
-
-        img_layer = psapi.ImageLayer_8bit(img_data, "Layer 1", width=width, height=height)
-        # Despite its docs ("0 indicates the layer is centered"), photoshopapi
-        # leaves a new layer centred on the canvas origin, half off-canvas.
-        img_layer.center_x = width / 2
-        img_layer.center_y = height / 2
-        document.add_layer(img_layer)
-
-        document.write(path)
-        return True
-    except Exception as e:
-        print(f"BPSD Create PSD Error: {e}")
-        return False
+    The layer gets ID 1: photoshopapi leaves new layers at 0 until Photoshop saves the file, and the node preview
+    tells layers apart by ID. Raises on failure.
+    """
+    document = getattr(psapi, f"LayeredFile_{bits}")(psapi.enum.ColorMode.rgb, width, height)
+    value = {"WHITE": 1.0, "BLACK": 0.0}.get(fill)
+    color = _from_unit(np.full((height, width), value if value is not None else 0.0), bits)
+    alpha = _from_unit(np.full((height, width), 1.0 if value is not None else 0.0), bits)
+    channels = {0: color, 1: color.copy(), 2: color.copy(), -1: alpha}
+    layer = getattr(psapi, f"ImageLayer_{bits}")(channels, "Layer 1", width=width, height=height)
+    # Despite its docs ("0 indicates the layer is centered"), photoshopapi
+    # leaves a new layer centred on the canvas origin, half off-canvas.
+    layer.center_x = width / 2
+    layer.center_y = height / 2
+    layer.layer_id = 1
+    document.add_layer(layer)
+    _write_psd(document, path)
 
 def rename_layer(psd_path, layer_id, new_name):
     try:
@@ -855,3 +927,252 @@ def set_clipping_mask(psd_path, layer_id, is_clipping):
     except Exception as e:
         print(f"BPSD Set Clipping Mask Error: {e}")
         return False
+
+
+# --- Layer structure edits ----------------------------------------------------------------------------------------
+# Each reads the PSD, changes it with photoshopapi and writes it back (see _write_psd). Layers are found by id, else
+# by index path, as get_layer does. Errors are raised for the operator to report.
+
+_GROUP_LAYERS = _layer_classes("GroupLayer")
+
+# Effect list keys in an 'lmfx' block and the key of their first instance in the 'lfx2' block Photoshop writes next
+# to it, so switching one instance off switches it off in both
+_MULTI_EFFECT_KEYS = {"dropShadowMulti": "DrSh", "innerShadowMulti": "IrSh", "solidFillMulti": "SoFi",
+                      "gradientFillMulti": "GrFl", "frameFXMulti": "FrFX"}
+
+
+def bits_of(layered_file):
+    """"8bit", "16bit" or "32bit"."""
+    return type(layered_file).__name__.rpartition("_")[2]
+
+
+def _depth(bits):
+    """(dtype, value of white) of a bit depth's channels."""
+    return {"8bit": (np.uint8, 255), "16bit": (np.uint16, 65535), "32bit": (np.float32, 1.0)}[bits]
+
+
+def _from_unit(values, bits):
+    """0-1 floats as channel values of the bit depth."""
+    dtype, white = _depth(bits)
+    values = np.clip(np.asarray(values, dtype=np.float32), 0.0, 1.0) * white
+    if dtype != np.float32:
+        values = np.rint(values)
+    return values.astype(dtype)
+
+
+def next_layer_id(layered_file):
+    return max((l.layer_id for l in _iter_layers(layered_file.layers)), default=0) + 1
+
+
+def _find(layered_file, layer_id=0, layer_path=""):
+    """(layer, parent group or None, index among the parent's layers, index path), by id, else index path."""
+    def walk(layers, parent, prefix, by_id):
+        for i, layer in enumerate(layers):
+            path = f"{prefix}/{i}" if prefix else str(i)
+            if (by_id and layer.layer_id == layer_id) or (not by_id and path == layer_path):
+                return layer, parent, i, path
+            if isinstance(layer, _GROUP_LAYERS):
+                found = walk(layer.layers, layer, path, by_id)
+                if found:
+                    return found
+        return None
+    found = None
+    if layer_id and layer_id > 0:
+        found = walk(layered_file.layers, None, "", True)
+    if found is None and layer_path:
+        found = walk(layered_file.layers, None, "", False)
+    return found or (None, None, -1, "")
+
+
+def _locate(layered_file, layer_id=0, layer_path=""):
+    """(layer, parent group or None for the top level, index among the parent's layers), by id, else index path.
+    (None, None, -1) when there is no such layer."""
+    return _find(layered_file, layer_id, layer_path)[:3]
+
+
+def _require(layered_file, layer_id, layer_path):
+    layer, parent, index = _locate(layered_file, layer_id, layer_path)
+    if layer is None:
+        raise LookupError("the layer is no longer in the PSD")
+    return layer, parent, index
+
+
+def _siblings(layered_file, parent):
+    return list(parent.layers) if parent is not None else list(layered_file.layers)
+
+
+def _edit(psd_path, change):
+    """Read the PSD, run change(layered_file) and write the file if it returns a result other than None."""
+    layered_file = psapi.LayeredFile.read(psd_path)
+    result = change(layered_file)
+    if result is not None:
+        _write_psd(layered_file, psd_path)
+    return result
+
+
+def move_layer_step(psd_path, layer_id, layer_path, up, expanded_group_ids=()):
+    """Move a layer one step up or down the way Photoshop's Bring Forward / Send Backward does: past the next layer,
+    into an expanded group next to it (its bottom going up, its top going down), and out of its group at the group's
+    edge. Returns False when it can't move any further (the file is left alone)."""
+    def change(layered_file):
+        layer, parent, index = _require(layered_file, layer_id, layer_path)
+        siblings = _siblings(layered_file, parent)
+        other_index = index - 1 if up else index + 1
+        if 0 <= other_index < len(siblings):
+            other = siblings[other_index]
+            if isinstance(other, _GROUP_LAYERS) and other.layer_id and other.layer_id in expanded_group_ids:
+                layered_file.insert_layer(layer, len(other.layers) if up else 0, other)
+            elif up:
+                layered_file.insert_layer_above(layer, other)
+            else:
+                layered_file.insert_layer_below(layer, other)
+            return True
+        if parent is None:
+            return None
+        if up:
+            layered_file.insert_layer_above(layer, parent)
+        else:
+            layered_file.insert_layer_below(layer, parent)
+        return True
+    return bool(_edit(psd_path, change))
+
+
+def _place_new(layered_file, layer, above_layer_id, above_layer_path, into_group):
+    """Insert a new layer above the reference layer (at the top of it when it is a group and into_group), at the top
+    of the file without one. Returns the layer that ends up directly above it, None if none."""
+    reference, parent, index = _locate(layered_file, above_layer_id, above_layer_path) \
+        if (above_layer_id or above_layer_path) else (None, None, -1)
+    if reference is None:
+        layered_file.insert_layer(layer, 0)
+        return None
+    if into_group and isinstance(reference, _GROUP_LAYERS):
+        layered_file.insert_layer(layer, 0, reference)
+        return None
+    siblings = _siblings(layered_file, parent)
+    layered_file.insert_layer_above(layer, reference)
+    return siblings[index - 1] if index > 0 else None
+
+
+def add_layer(psd_path, kind="LAYER", name="Layer 1", above_layer_id=0, above_layer_path="", into_group=False):
+    """Add an empty pixel layer (kind "LAYER") or group ("GROUP") above the given layer, see _place_new. A pixel layer
+    put between a clipped layer and what it clips to is clipped too, as in Photoshop. Returns the new layer's id."""
+    def change(layered_file):
+        bits = bits_of(layered_file)
+        w, h = layered_file.width, layered_file.height
+        if kind == "GROUP":
+            layer = getattr(psapi, f"GroupLayer_{bits}")(layer_name=name, is_collapsed=False)
+        else:
+            dtype, _ = _depth(bits)
+            channels = {c: np.zeros((h, w), dtype) for c in (0, 1, 2, -1)}
+            layer = getattr(psapi, f"ImageLayer_{bits}")(channels, name, width=w, height=h)
+            layer.center_x, layer.center_y = w / 2, h / 2
+        layer.layer_id = next_layer_id(layered_file)
+        above = _place_new(layered_file, layer, above_layer_id, above_layer_path, into_group)
+        if kind != "GROUP" and above is not None and above.clipping_mask:
+            layer.clipping_mask = True
+        return layer.layer_id
+    return _edit(psd_path, change)
+
+
+def delete_layer(psd_path, layer_id, layer_path):
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        layered_file.remove_layer(layer)
+        return True
+    return _edit(psd_path, change)
+
+
+def group_layer(psd_path, layer_id, layer_path, name="Group 1"):
+    """Put a layer in a new group in its place (Photoshop's Group Layers). Returns the group's id."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        group = getattr(psapi, f"GroupLayer_{bits_of(layered_file)}")(layer_name=name, is_collapsed=False)
+        group.layer_id = next_layer_id(layered_file)
+        layered_file.insert_layer_above(group, layer)
+        layered_file.insert_layer(layer, 0, group)
+        return group.layer_id
+    return _edit(psd_path, change)
+
+
+def ungroup(psd_path, group_id, group_path):
+    """Move a group's layers out in its place and delete the group (Photoshop's Ungroup Layers). Returns the id of
+    the layer that was its top one, 0 when it was empty."""
+    def change(layered_file):
+        group, _, _ = _require(layered_file, group_id, group_path)
+        if not isinstance(group, _GROUP_LAYERS):
+            raise ValueError(f"'{group.name}' is not a group")
+        children = list(group.layers)
+        for child in children:          # each lands right above the group: the order is kept
+            layered_file.insert_layer_above(child, group)
+        layered_file.remove_layer(group)
+        return children[0].layer_id if children else 0
+    return _edit(psd_path, change)
+
+
+def move_to_group(psd_path, layer_id, layer_path, group_id=0, group_path=""):
+    """Move a layer to the top of a group, or with no group out to the top level, right above the top level group
+    it was in. Returns False when it is already there."""
+    def change(layered_file):
+        layer, parent, index = _require(layered_file, layer_id, layer_path)
+        if not (group_id or group_path):
+            if parent is None:
+                return None
+            path = _find(layered_file, layer_id, layer_path)[3]
+            top = layered_file.layers[int(path.split("/")[0])]       # the top level group it is in
+            layered_file.insert_layer_above(layer, top)
+            return True
+        group, _, _ = _require(layered_file, group_id, group_path)
+        if not isinstance(group, _GROUP_LAYERS):
+            raise ValueError(f"'{group.name}' is not a group")
+        if parent is not None and parent.layer_id == group.layer_id and index == 0:
+            return None
+        layered_file.insert_layer(layer, 0, group)     # ValueError for the layer itself or a group inside it
+        return True
+    return bool(_edit(psd_path, change))
+
+
+def set_layer_mask(psd_path, layer_id, layer_path, mask, default_color=255):
+    """Give a layer a pixel mask: mask is a canvas sized 0-1 array, top row first. None deletes the mask.
+    default_color is the mask's value outside its pixels, 0-255."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        if mask is None:
+            if not hasattr(layer, "remove_mask"):
+                raise RuntimeError("this photoshopapi version can't delete masks (needs 0.9.7)")
+            layer.remove_mask()
+            return True
+        bits = bits_of(layered_file)
+        h, w = mask.shape
+        layer.mask = _from_unit(mask, bits)
+        layer.mask_position = psapi.geometry.Point2D(w / 2, h / 2)
+        layer.mask_default_color = int(default_color)
+        layer.mask_disabled = False
+        return True
+    return _edit(psd_path, change)
+
+
+def set_effect_enabled(psd_path, layer_id, layer_path, key, index, enabled):
+    """Switch one effect of a layer's style on or off. key and index as layer_effects.decode lists them."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        if not hasattr(layer, "set_effect_enabled"):
+            raise RuntimeError("this photoshopapi version can't switch effects (needs 0.9.7)")
+        done = [layer.set_effect_enabled(key, index, bool(enabled))]
+        if index == 0 and key in _MULTI_EFFECT_KEYS:
+            done.append(layer.set_effect_enabled(_MULTI_EFFECT_KEYS[key], 0, bool(enabled)))
+        if not any(done):
+            raise LookupError(f"'{layer.name}' has no effect '{key}'")
+        return True
+    return _edit(psd_path, change)
+
+
+def set_effects_visible(psd_path, layer_id, layer_path, visible):
+    """Show or hide a layer's whole style, keeping the effects' own switches."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        if not hasattr(layer, "set_effects_visible"):
+            raise RuntimeError("this photoshopapi version can't switch effects (needs 0.9.7)")
+        if not layer.set_effects_visible(bool(visible)):
+            raise LookupError(f"'{layer.name}' has no layer style")
+        return True
+    return _edit(psd_path, change)

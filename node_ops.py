@@ -31,29 +31,49 @@ from . import fx_preview, ui_ops
 #   - A Pass Through group that has clipped layers on it is treated as an
 #     isolated Normal group. That is exact when its children are Normal; with
 #     other modes inside Photoshop does something in between.
-#   - Hue/Saturation, Curves, Gradient Map and Posterize layers recolour what is below
+#   - Hue/Saturation, Curves, Levels, Gradient Map and Posterize layers recolour what is below
 #     them and are then blended back over it by their blend mode, opacity and
 #     mask. They never add coverage: over transparent pixels they do nothing.
 #     Other adjustment kinds show the sidebar's stand-in colour instead.
 #   - Fill opacity scales a layer's own pixels like opacity, but not its effects.
 #   - Layer effects (fx_preview bakes their maps; see fx_unit). A layer with
-#     Bevel & Emboss or Drop Shadow is composited twice: "inside", the layer
-#     content at fill over the backdrop, then the bevel's inside part; and
-#     "outside", the bare backdrop, then the bevel's outside part. The two are
-#     mixed by the layer's coverage (alpha x mask) and the result faded against
-#     the backdrop by opacity. Drop shadows go under both, except that "Layer
-#     Knocks Out Drop Shadow" (the default) keeps them off the inside: that is
-#     how Photoshop shows a shadow through partly transparent pixels in full
-#     but not through fill. Each effect part is a layer of its own colour, mode
-#     and opacity. Measured against Photoshop: bevels within 2.4/255, shadows
-#     within 1/255.
+#     effects is composited twice: "inside", the layer content at fill over the
+#     backdrop, then (bottom to top) its inner glows, inner shadows, the inside
+#     parts of its strokes and the bevel's inside part; and "outside", the bare
+#     backdrop, then the outside parts of its strokes and the bevel's. The two
+#     are mixed by the layer's coverage (alpha x mask) and the result faded
+#     against the backdrop by opacity. Drop shadows, then outer glows, go under
+#     both, except that the layer knocks out outer glows, and drop shadows when
+#     "Layer Knocks Out Drop Shadow" is on (the default), keeping them off the
+#     inside: that is how Photoshop shows a shadow through partly transparent
+#     pixels in full but not through fill. Each effect part is a layer of its
+#     own colour, mode and opacity; of several effects of a kind the first is
+#     on top. Measured against Photoshop: bevels within 2.4/255, shadows, glows
+#     and inner shadows within 2/255 (99th percentile), strokes within 1/255
+#     but for some edge pixels (see matte_bake).
+#   - Effects on a clipped layer are computed from its own pixels and
+#     composited over its base's colour like those of any layer; the clipping
+#     group keeps the base's coverage. The base's own effects go over its
+#     clipped layers.
+#   - A group's effects are computed from its merged result: the alpha of its
+#     children on transparency (their opacity, fill, masks and effects count,
+#     clipped and adjustment layers don't), times the group mask, in 8 bits
+#     (fx_preview). An isolated group with effects renders exactly like one
+#     layer of its merged pixels with them (Photoshop renders match pixel for
+#     pixel). A Pass Through group's children still go straight onto the
+#     backdrop (onto the drop shadows it doesn't knock out); for its effects
+#     that result is divided back by the merged alpha, as if it were a layer of
+#     that colour, which is then faded by fill and mixed by coverage like a
+#     layer's content (within 2/255, p99, of Photoshop's renders).
+#   - A group's Fill fades its content like a layer's, its effects excepted;
+#     without effects it acts as opacity. Isolated or Pass Through alike.
 #
 # Each blend mode is a shared node group (".BPSD Blend <Mode>"), so changing a
 # layer's mode only swaps the node_tree of one group node.
 
 # Bump when the generated graph changes shape: trees built by an older version
 # are rebuilt instead of patched by the update operator.
-GRAPH_VERSION = 7
+GRAPH_VERSION = 10
 
 # Bump when a shared group's contents change; stale groups are rebuilt in place.
 SHARED_GROUP_VERSION = 1
@@ -111,10 +131,6 @@ BLEND_LABELS = {m[0]: m[1] for m in _MODES if m}
 
 
 def get_effective_visibility(item):
-    if item.visibility_override == 'HIDE':
-        return False
-    if item.visibility_override == 'SHOW':
-        return True
     return item.is_visible
 
 
@@ -125,8 +141,8 @@ def effective_opacity(item):
 
 
 def fill_opacity(item):
-    """Photoshop's Fill: fades a layer's own pixels but not its effects. Groups have none that matters here."""
-    return 1.0 if item.layer_type == 'GROUP' else item.fill_opacity
+    """Photoshop's Fill: fades a layer's own pixels (a group's content) but not its effects."""
+    return item.fill_opacity
 
 
 def get_immediate_children(layer_list, parent_index):
@@ -168,7 +184,7 @@ def is_isolated(item, has_clips):
 
 
 # Adjustment kinds the preview computes (photoshopapi's adjustment_type names)
-LIVE_ADJUSTMENTS = {'hue_saturation', 'curves', 'gradient_map', 'posterize'}
+LIVE_ADJUSTMENTS = {'hue_saturation', 'curves', 'levels', 'gradient_map', 'posterize'}
 
 
 def adjustment_settings(item):
@@ -533,6 +549,27 @@ def _fx_window_body(g, uv, u0, v0, u1, v1):
     return (g.math('MULTIPLY', inside_u, inside_v),)
 
 
+def _unpremultiply_body(g, cb, ab, cg, ag, k):
+    # The colour (and alpha) a group result composited over the backdrop would have if its coverage were k
+    # times as much: backdrop + (group - backdrop) k, in premultiplied space. k = 1 / the group's merged alpha.
+    pb = g.vec('SCALE', cb, scale=ab)
+    pg = g.vec('SCALE', cg, scale=ag)
+    ao = g.math('ADD', ab, g.math('MULTIPLY', g.math('SUBTRACT', ag, ab), k), clamp=True)
+    num = g.vec('ADD', pb, g.vec('SCALE', g.vec('SUBTRACT', pg, pb), scale=k))
+    return _clamp01(g, g.vec('SCALE', num, scale=g.math('DIVIDE', 1.0, g.math('MAXIMUM', ao, EPS)))), ao
+
+
+def unpremultiply_group():
+    return _shared_group(
+        ".BPSD Unpremultiply",
+        [("Backdrop", 'NodeSocketColor'), ("Backdrop Alpha", 'NodeSocketFloat'),
+         ("Group", 'NodeSocketColor'), ("Group Alpha", 'NodeSocketFloat'),
+         ("Factor", 'NodeSocketFloat')],
+        [("Color", 'NodeSocketColor'), ("Alpha", 'NodeSocketFloat')],
+        _unpremultiply_body,
+    )
+
+
 def fx_window_group():
     return _shared_group(
         ".BPSD FX Window",
@@ -817,6 +854,65 @@ def curves_tables(settings, budget=64):
     return tables
 
 
+def ps_levels(record):
+    """Photoshop's levels [input black, input white, output black, output white, gamma] (0-255) as f on 0..1.
+
+    The midtones follow t ** (1 / gamma) of the input t (0..1 between the input points), except that Photoshop
+    limits the slope at black for gammas above 1, as Adobe's DNG SDK does for its gamma curves: slope 2 ** gamma at
+    0, joined by a cubic Hermite segment to the power curve at x1 = 2 s0 ** (1 / (e - 1)). Measured on 8-bit ramps
+    against Photoshop 2023 for gammas 0.1 to 9.99, within 1/255 but for single steps of 2 or 3 at the steep start
+    (Photoshop rounds the input mapping to 8 bits there).
+    """
+    i0, i1, o0, o1, gamma = record
+    lo, span = i0 / 255.0, max(i1 - i0, 1) / 255.0
+    out0, out_span = o0 / 255.0, (o1 - o0) / 255.0
+    e = 1.0 / max(gamma, 0.01)
+    x1 = y1 = s0 = s1 = 0.0
+    if gamma > 1.0:
+        s0 = 2.0 ** gamma
+        x1 = 2.0 * s0 ** (1.0 / (e - 1.0))
+        y1, s1 = x1 ** e, e * x1 ** (e - 1.0)
+
+    def f(x):
+        t = min(max((x - lo) / span, 0.0), 1.0)
+        if t < x1:
+            b, c = t / x1, (x1 - t) / x1
+            v = s0 * x1 * b * c * c + (y1 * (2.0 - b + c) - s1 * x1 * c) * b * b
+        else:
+            v = t ** e
+        return out0 + out_span * v
+    return f
+
+
+def levels_tables(settings, budget=64):
+    """Per channel (R, G, B): [(x, y)] of that channel's levels followed by master, as curves_tables."""
+    master = ps_levels(settings["master"])
+    channels = settings["channels"] or [[0, 255, 0, 255, 1.0]]
+    if len(channels) < 3:                      # grayscale documents: one record for all
+        channels = [channels[0]] * 3
+    tables = []
+    for record in channels[:3]:
+        f = ps_levels(record)
+        xs = {0.0, 1.0, record[0] / 255.0, record[1] / 255.0}
+        tables.append([(x, v[0]) for x, v in _fit_polyline(lambda x: (master(f(x)),), xs, budget)])
+    return tables
+
+
+def fill_rgb_curves(node, tables):
+    """Set an RGB Curves node's R, G and B curves to straight lines through the table points; C stays straight."""
+    for curve, table in zip(node.mapping.curves[:3], tables):
+        points = curve.points
+        while len(points) > 2:
+            points.remove(points[1])
+        points[0].location = table[0]
+        points[1].location = table[-1]
+        for x, v in table[1:-1]:
+            points.new(x, v)
+        for p in points:
+            p.handle_type = 'VECTOR'
+    node.mapping.update()
+
+
 def _srgb_decode(v):
     return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
 
@@ -945,6 +1041,22 @@ def update_gradient_map_preview(props, layer_id, settings):
     for node in ng.nodes:
         if node.type == 'VALTORGB' and node.get("bpsd_layer_id") == layer_id:
             fill_gradient_ramp(node.color_ramp, settings)
+            found = True
+    return found
+
+
+def update_levels_preview(props, layer_id, settings):
+    """Refill a levels layer's curves in the preview in place, without rebuilding the tree.
+    Returns whether the layer had a levels node."""
+    ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
+    if ng is None or not settings:
+        return False
+    found = False
+    tables = None
+    for node in ng.nodes:
+        if node.type == 'CURVE_RGB' and node.get("bpsd_layer_id") == layer_id and node.get("bpsd_levels"):
+            tables = tables or levels_tables(settings)
+            fill_rgb_curves(node, tables)
             found = True
     return found
 
@@ -1159,7 +1271,19 @@ class _PSDBuilder:
             return self.gradient_map(item, settings, below, y, frame)
         if item.adjustment_type == 'posterize':
             return self.posterize(item, settings, below, y, frame)
+        if item.adjustment_type == 'levels':
+            return self.levels(item, settings, below, y, frame)
         return self.hue_saturation(item, settings, below, y, frame)
+
+    def levels(self, item, settings, below, y, frame):
+        # Always a node, even when it changes nothing: edits refill it in place (update_levels_preview)
+        node = self.new('ShaderNodeRGBCurve', self.x, y, frame, item, "Levels")
+        node.width = 240
+        node["bpsd_levels"] = True
+        fill_rgb_curves(node, levels_tables(settings))
+        self.links.new(below, node.inputs['Color'])
+        self.x += self.COLUMN + 60
+        return node.outputs['Color']
 
     def posterize(self, item, settings, below, y, frame):
         # Always a node, even at 255 levels: the slider updates it in place (update_posterize_preview)
@@ -1173,16 +1297,7 @@ class _PSDBuilder:
             return below
         node = self.new('ShaderNodeRGBCurve', self.x, y, frame, item, "Curves")
         node.width = 240
-        # curves[0..2] are R, G, B; curves[3] (C) stays straight
-        for curve, table in zip(node.mapping.curves[:3], tables):
-            points = curve.points
-            points[0].location = table[0]
-            points[1].location = table[-1]
-            for x, v in table[1:-1]:
-                points.new(x, v)
-            for p in points:
-                p.handle_type = 'VECTOR'
-        node.mapping.update()
+        fill_rgb_curves(node, tables)
         self.links.new(below, node.inputs['Color'])
         self.x += self.COLUMN + 60
         return node.outputs['Color']
@@ -1309,13 +1424,20 @@ class _PSDBuilder:
             if clip_result is None:
                 continue
             c_color, c_shape = clip_result
+            c_fx = self.fx.assign.get(fx_preview.layer_key(clip))
+            if c_fx:
+                # Effects and all, over the base's colour as if opaque: the group keeps the base's coverage
+                color = self.fx_unit(clip, c_fx, c_color, c_shape, (color, 1.0), y + 400, c_frame, uv)[0]
+                continue
             k = self.opacity(c_shape, y + 400, c_frame, clip)
             blended = self.group_node(blend_group(unit_blend_mode(clip)), y + 400, c_frame, clip,
                                       "Blend", Backdrop=color, Layer=c_color)
             blended["bpsd_blend"] = True
             color = self.mix_color(k, color, blended.outputs['Color'], y + 400, c_frame, clip, "Clip")
 
-        fx = None if adjusts else self.fx.assign.get(fx_preview.layer_key(item))
+        # An adjustment layer with effects is drawn like a layer whose pixels are the adjusted backdrop and whose
+        # shape is its mask
+        fx = self.fx.assign.get(fx_preview.layer_key(item))
         if fx:
             return self.fx_unit(item, fx, color, shape, backdrop, y, frame, uv)
 
@@ -1384,34 +1506,56 @@ class _PSDBuilder:
             maps[part] = socks
         return maps
 
-    def fx_unit(self, item, fx, color, shape, backdrop, y, frame, uv):
-        """A layer with previewed effects: see the notes at the top of the file."""
+    def fx_unit(self, item, fx, color, shape, backdrop, y, frame, uv, children=None):
+        """A layer with previewed effects: see the notes at the top of the file.
+
+        children: (index, mask socket or None) of a Pass Through group, whose children are composited onto the
+        backdrop in place of color; its shape is the "shape" part of the pages.
+        """
         bg_color, bg_alpha = backdrop if backdrop is not None else (None, 0.0)
         maps = self.fx_maps(item, fx, y, frame, uv)
+        if children is not None:
+            shape = maps["shape"][0]
+        # {kind: [(effect id, effect)]}, in descriptor order; drawn last to first, so the first ends up on top
+        kinds = {}
+        for fx_id, _, args in fx_preview.drawn_effects(self.props, item):
+            kinds.setdefault(args[0].get("kind"), []).append((fx_id, args[0]))
 
-        # Drop shadows, the last one in the list lowest. Outside they all go over the backdrop; inside only
-        # those the layer doesn't knock out.
-        outside = under = (bg_color, bg_alpha)
-        shadows = fx_preview.shadow_settings(self.props, item)
-        for i in reversed(range(len(shadows))):
-            matte = maps.get(f"shadow{i}")
-            if matte is None:
-                continue
-            shadow = shadows[i][0]
-            outside = self.effect_layer(outside, matte[0], shadow, y - 300, frame, item)
-            if not shadow.get("knocks_out", True):
-                under = self.effect_layer(under, matte[0], shadow, y, frame, item)
+        def layers(state, kind, part="", y=y):
+            for fx_id, effect in reversed(kinds.get(kind, [])):
+                matte = maps.get(fx_id + part)
+                if matte is not None:
+                    state = self.effect_layer(state, matte[0], effect, y, frame, item)
+            return state
+
+        # Under the layer, drop shadows then outer glows. Outside they all go over the backdrop; inside only the
+        # drop shadows the layer doesn't knock out (it always knocks out glows).
+        outside = layers((bg_color, bg_alpha), "drop_shadow", y=y - 300)
+        under = (bg_color, bg_alpha)
+        for fx_id, shadow in reversed(kinds.get("drop_shadow", [])):
+            if fx_id in maps and not shadow.get("knocks_out", True):
+                under = self.effect_layer(under, maps[fx_id][0], shadow, y, frame, item)
+        outside = layers(outside, "outer_glow", y=y - 300)
 
         fill = self.new('ShaderNodeValue', self.x, y - 200, frame, item, "Fill")
         fill.outputs[0].default_value = fill_opacity(item)
-        blended = self.group_node(blend_group(unit_blend_mode(item)), y, frame, item,
-                                  "Blend", Backdrop=under[0], Layer=color)
-        blended["bpsd_blend"] = True
-        comp = self.group_node(composite_group(), y, frame, item, "Composite",
-                               Backdrop=under[0], **{"Backdrop Alpha": under[1]},
-                               Layer=color, **{"Layer Alpha": fill.outputs[0]},
-                               Blended=blended.outputs['Color'])
-        inside = (comp.outputs['Color'], comp.outputs['Alpha'])
+        if children is not None:
+            inside = self.pass_through_content(item, children, under, shape, fill.outputs[0], y, frame, uv)
+        else:
+            blended = self.group_node(blend_group(unit_blend_mode(item)), y, frame, item,
+                                      "Blend", Backdrop=under[0], Layer=color)
+            blended["bpsd_blend"] = True
+            comp = self.group_node(composite_group(), y, frame, item, "Composite",
+                                   Backdrop=under[0], **{"Backdrop Alpha": under[1]},
+                                   Layer=color, **{"Layer Alpha": fill.outputs[0]},
+                                   Blended=blended.outputs['Color'])
+            inside = (comp.outputs['Color'], comp.outputs['Alpha'])
+
+        inside = layers(inside, "inner_glow")
+        inside = layers(inside, "inner_shadow")
+        # A stroke's parts: inside over the content, outside over the backdrop (each a share of what it may cover)
+        inside = layers(inside, "stroke", ".in")
+        outside = layers(outside, "stroke", ".out", y=y - 300)
 
         bevel = fx_preview.bevel_settings(self.props, item)
         if bevel is not None and "in" in maps:
@@ -1432,9 +1576,30 @@ class _PSDBuilder:
                                Group=mixed.outputs['Color'], **{"Group Alpha": mixed.outputs['Alpha']}, Factor=fade)
         return node.outputs['Color'], node.outputs['Alpha']
 
+    def pass_through_content(self, item, children, under, shape, fill, y, frame, uv):
+        """A Pass Through group's content for its effects: its children composited onto under, divided back by
+        their merged alpha (shape / mask) as if they were one layer of that colour, then faded by fill."""
+        index, mask = children
+        self.x += self.COLUMN
+        result = self.stack(index, None if under[0] is None else under, y, uv)
+        if result is None:
+            result = under
+        safe = self.math('MAXIMUM', shape, 1.0 / 1024, y - 200, frame, item, "Shape")
+        k = self.math('DIVIDE', mask if mask is not None else 1.0, safe, y - 200, frame, item, "1 / Merged Alpha")
+        u = self.group_node(unpremultiply_group(), y, frame, item, "Unpremultiply",
+                            Backdrop=under[0], **{"Backdrop Alpha": under[1]},
+                            Group=result[0], **{"Group Alpha": result[1]}, Factor=k)
+        node = self.group_node(pass_through_group(), y, frame, item, "Fill Fade",
+                               Backdrop=under[0], **{"Backdrop Alpha": under[1]},
+                               Group=u.outputs['Color'], **{"Group Alpha": u.outputs['Alpha']}, Factor=fill)
+        return node.outputs['Color'], node.outputs['Alpha']
+
     def pass_through(self, index, item, backdrop, y, frame, uv):
         uv = self.item_uv(item, y, frame, uv)
         mask = self.mask(index, item, y, frame, uv)
+        fx = self.fx.assign.get(fx_preview.layer_key(item))
+        if fx and "shape" in fx:
+            return self.fx_unit(item, fx, None, None, backdrop, y, frame, uv, children=(index, mask))
         fade = self.opacity(mask, y, frame, item)
 
         self.x += self.COLUMN
@@ -1560,6 +1725,50 @@ def build_psd_tree(ng, props, layout=None):
         _sock(output_mix.inputs, 'B_Color').default_value = (0.5, 0.5, 0.5, 1.0)
 
     mix_result = _sock(output_mix.outputs, 'Result_Color')
+
+    # Stencil view: while the stencil mask is what's being painted (paint_mask_ops), its unselected (black) parts
+    # are tinted red over the result, like Photoshop's Quick Mask. The image node also makes the stencil a paint
+    # slot of the material, so Material mode can paint it.
+    from . import paint_mask_ops
+    import_stencil = paint_mask_ops.stencil_image()
+    stencil_tex = nodes.new('ShaderNodeTexImage')
+    stencil_tex.image = import_stencil
+    stencil_tex.label = "Stencil"
+    stencil_tex.interpolation = get_interpolation_mode(props)
+    stencil_tex.location = (end_x + 150, 450)
+    stencil_tex[paint_mask_ops.NODE_KEY] = True
+    links.new(input_node.outputs['UV'], stencil_tex.inputs['Vector'])
+    stencil_on = nodes.new('ShaderNodeValue')
+    stencil_on.label = "Stencil View"
+    stencil_on.location = (end_x + 150, 150)
+    stencil_on.outputs[0].default_value = 1.0 if (props.stencil_is_target and import_stencil is not None) else 0.0
+    stencil_on[paint_mask_ops.VIEW_KEY] = True
+    unselected = nodes.new('ShaderNodeMath')
+    unselected.operation = 'SUBTRACT'
+    unselected.location = (end_x + 400, 500)
+    unselected.inputs[0].default_value = 1.0
+    links.new(stencil_tex.outputs['Color'], unselected.inputs[1])
+    tint = nodes.new('ShaderNodeMath')
+    tint.operation = 'MULTIPLY'
+    tint.location = (end_x + 400, 350)
+    links.new(unselected.outputs[0], tint.inputs[0])
+    links.new(stencil_on.outputs[0], tint.inputs[1])
+    half = nodes.new('ShaderNodeMath')
+    half.operation = 'MULTIPLY'
+    half.location = (end_x + 550, 350)
+    links.new(tint.outputs[0], half.inputs[0])
+    half.inputs[1].default_value = 0.5
+    stencil_mix = nodes.new('ShaderNodeMix')
+    stencil_mix.data_type = 'RGBA'
+    stencil_mix.blend_type = 'MIX'
+    stencil_mix.label = "Stencil Tint"
+    stencil_mix.location = (end_x + 700, 100)
+    links.new(half.outputs[0], _sock(stencil_mix.inputs, 'Factor_Float'))
+    links.new(mix_result, _sock(stencil_mix.inputs, 'A_Color'))
+    _sock(stencil_mix.inputs, 'B_Color').default_value = (1.0, 0.0, 0.0, 1.0)
+    mix_result = _sock(stencil_mix.outputs, 'Result_Color')
+    output_node.location = (end_x + 1000, 0)
+
     links.new(mix_result, output_node.inputs['Out Color'])
     links.new(final_alp, output_node.inputs['Out Alpha'])
 
@@ -1581,6 +1790,10 @@ def build_psd_tree(ng, props, layout=None):
     links.new(mix_shader.outputs['Shader'], output_node.inputs['Out Shader'])
 
     fx_preview.drop_unused_pages(props, layout)
+    try:
+        ui_ops.keep_paint_target(bpy.context, props)
+    except Exception as e:
+        print(f"BPSD: Could not keep the paint target on the selected layer: {e}")
 
 
 class BPSD_OT_create_psd_nodes(bpy.types.Operator):

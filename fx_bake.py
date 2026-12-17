@@ -100,6 +100,13 @@ def change_boxes(changed, reach, band=128):
     return boxes
 
 
+def _pad(P):
+    """Padding for a window over the effect's whole rectangle. margin is enough: the shape is at least that far
+    from the padded border, so the filters only see flat, empty field there; and reach always is. The smaller
+    one (a glow whose contour lifts empty field has a margin of "everywhere")."""
+    return min(max(P.margin, 0), max(P.reach, 0))
+
+
 def crop(alpha, P):
     """(rect, maps): the effect's maps over the only region where they can be non-zero, (None, None) when there
     is nothing to draw. Outside rect every map is 0."""
@@ -109,9 +116,7 @@ def crop(alpha, P):
     rect = shape_rect(alpha, P.margin, P.offset)
     if rect is None:
         return None, None
-    # margin is enough padding: the shape is at least that far from the padded border, so the filters only see
-    # flat, empty field there
-    return rect, P.window(alpha, rect, max(P.margin, 0))
+    return rect, P.window(alpha, rect, _pad(P))
 
 
 def update(alpha, P, rect, maps, changed, grow_only=False):
@@ -142,7 +147,7 @@ def update(alpha, P, rect, maps, changed, grow_only=False):
     work = sum((y1 - y0 + 4 * P.reach) * (x1 - x0 + 4 * P.reach) for y0, y1, x0, x1 in boxes)
     full = (new_rect[1] - new_rect[0] + 2 * P.margin) * (new_rect[3] - new_rect[2] + 2 * P.margin)
     if rect is None or maps is None or work > 0.5 * full:
-        return new_rect, P.window(alpha, new_rect, P.reach if grow_only else max(P.margin, 0))
+        return new_rect, P.window(alpha, new_rect, P.reach if grow_only else _pad(P))
 
     ny0, ny1, nx0, nx1 = new_rect
     out_maps = [np.zeros((ny1 - ny0, nx1 - nx0), np.float32) for _ in range(P.n_maps)]
@@ -170,13 +175,13 @@ def fit(alpha, P, rect, maps):
         return None, None
     new = shape_rect(alpha, P.margin, P.offset)
     if new is None or rect is None or maps is None:
-        return new, (None if new is None else P.window(alpha, new, max(P.margin, 0)))
+        return new, (None if new is None else P.window(alpha, new, _pad(P)))
     if new == tuple(rect):
         return rect, maps
     oy0, oy1, ox0, ox1 = rect
     ny0, ny1, nx0, nx1 = new
     if ny0 < oy0 or ny1 > oy1 or nx0 < ox0 or nx1 > ox1:
-        return new, P.window(alpha, new, max(P.margin, 0))
+        return new, P.window(alpha, new, _pad(P))
     return new, [m[ny0 - oy0:ny1 - oy0, nx0 - ox0:nx1 - ox0].copy() for m in maps]
 
 

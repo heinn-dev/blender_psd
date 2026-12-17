@@ -8,8 +8,9 @@ within 1/255 except Spread at 75% and up (below):
 
 * Size: two box blurs per axis, both max(size, 2) pixels wide, one rounding its half-width down and one up
   (a triangle filter, so it stays centred for even sizes). Size 1 blurs like size 2, size 0 not at all.
-* Spread: the shape is first dilated by R = size - b pixels and then blurred at width b = floor(size *
-  (1 - spread)). The dilation is Euclidean with an anti-aliased edge: clamp(R + 0.5 - distance to the edge).
+* Spread: the shape is first dilated by R = round(size * spread) pixels (halves up) and then blurred at width
+  b = size - R (`spread_split`; an Inner Shadow's 20% choke of 6 px is 1 px of it, then 5 of blur). The
+  dilation is Euclidean with an anti-aliased edge: clamp(R + 0.5 - distance to the edge).
   Photoshop's own dilation is a polygon close to that disc, so at 75%+ spread single edge pixels at corners are
   off by up to 0.4 (they are what the blur would soften).
 * Distance: a whole-pixel offset, round(-distance cos angle) right and round(distance sin angle) down.
@@ -36,6 +37,13 @@ def offset(distance, angle):
     a = math.radians(angle)
     # Halves round up (5 px at 30 degrees moves 3 down); the epsilon keeps float noise from turning 2.5 into 2
     return (int(math.floor(distance * math.sin(a) + 0.5 + 1e-6)), int(math.floor(-distance * math.cos(a) + 0.5 + 1e-6)))
+
+
+def spread_split(size, spread):
+    """(R, b) for a whole-pixel size and a spread (or choke) of 0..1: pixels of dilation, then of blur."""
+    # The epsilon keeps 10 * 25% at 3 when float noise makes it 2.4999...
+    R = min(int(math.floor(size * spread + 0.5 + 1e-6)), size)
+    return R, size - R
 
 
 def _box(a, w, axis, right):
@@ -86,9 +94,7 @@ class _Params:
     def __init__(self, shadow, angle, scale=1.0):
         size = max(int(round(float(shadow.get("size", 5.0)) * scale)), 0)
         spread = min(max(float(shadow.get("spread", 0.0)), 0.0), 1.0)
-        # Whole pixels, as Photoshop has them; the epsilon keeps 15 * 70% at 10 (not 10.499...)
-        self.b = int(math.floor(size * (1.0 - spread) + 1e-6))
-        self.R = size - self.b
+        self.R, self.b = spread_split(size, spread)
         self.offset = offset(float(shadow.get("distance", 0.0)) * scale, angle)
         self.lut = bevel_bake.contour_lut(shadow.get("contour"))
         self.empty = float(shadow.get("opacity", 1.0)) <= 0.0

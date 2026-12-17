@@ -149,6 +149,9 @@ def _layer_spec(update):
     if update.get("opacity") is not None:
         spec["opacity"] = float(update["opacity"])
 
+    if update.get("visible") is not None:
+        spec["visible"] = bool(update["visible"])
+
     # Gradient map settings in psd_engine._gradient_map_settings' format, set through Photoshop's actions
     if update.get("gradient"):
         spec["gradient"] = update["gradient"]
@@ -159,6 +162,10 @@ def _layer_spec(update):
     # Posterize settings ({"levels": n}), set through Photoshop's actions
     if update.get("posterize"):
         spec["posterize"] = update["posterize"]
+
+    # Levels settings ({"master": record, "channels": [...]}, see psd_engine._levels_settings), likewise
+    if update.get("levels"):
+        spec["levels"] = update["levels"]
 
     return spec, needs_image
 
