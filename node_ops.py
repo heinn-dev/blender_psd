@@ -524,6 +524,12 @@ def _sat(g, c):
 def _pick_by_lum(g, a, b, op):
     return g.mix(g.math(op, _lum(g, b), _lum(g, a)), a, b, 'RGBA')
 
+# Photoshop's "special eight" modes don't fade an effect by its strength (shading or glow amount times opacity):
+# they fade the effect's colour towards the mode's neutral colour (the one that changes nothing) and blend that at
+# full strength. Plain layers fade normally. Hard Mix has no neutral colour and keeps the plain fade.
+EFFECT_NEUTRAL = {'COLORBURN': 1.0, 'LINEARBURN': 1.0, 'COLORDODGE': 0.0, 'LINEARDODGE': 0.0, 'VIVIDLIGHT': 0.5,
+                  'LINEARLIGHT': 0.5, 'DIFFERENCE': 0.0}
+
 _BLEND_FUNCS = {
     'NORMAL':       lambda g, a, b: b,
     'DISSOLVE':     lambda g, a, b: b,        # random dither in Photoshop; this is its average
@@ -585,6 +591,28 @@ def _composite_body(g, cb, ab, cs, a_s, blended):
     ao = g.math('ADD', a_s, wb)
     num = g.vec('ADD', g.vec('SCALE', cs, scale=a_s), g.vec('SCALE', cb, scale=wb))
     return g.vec('SCALE', num, scale=g.math('DIVIDE', 1.0, ao)), ao
+
+
+def _effect_neutral_body(g, cb, ab, cs, a_s, blended):
+    # An effect in a special mode (EFFECT_NEUTRAL): blended = B(Cb, Cs faded towards the neutral colour by as),
+    # applied at full strength over the backdrop; where there is no backdrop the effect's own colour, as coverage:
+    #   ao = ab + as (1 - ab)
+    #   Co = (ab B + as (1 - ab) Cs) / ao
+    wl = g.math('MULTIPLY', a_s, g.math('SUBTRACT', 1.0, ab))
+    ao = g.math('ADD', ab, wl)
+    num = g.vec('ADD', g.vec('SCALE', blended, scale=ab), g.vec('SCALE', cs, scale=wl))
+    return g.vec('SCALE', num, scale=g.math('DIVIDE', 1.0, g.math('MAXIMUM', ao, EPS))), ao
+
+
+def effect_neutral_group():
+    return _shared_group(
+        ".BPSD Effect Composite",
+        [("Backdrop", 'NodeSocketColor'), ("Backdrop Alpha", 'NodeSocketFloat'),
+         ("Layer", 'NodeSocketColor'), ("Layer Alpha", 'NodeSocketFloat'),
+         ("Blended", 'NodeSocketColor')],
+        [("Color", 'NodeSocketColor'), ("Alpha", 'NodeSocketFloat')],
+        _effect_neutral_body,
+    )
 
 
 def _composite_normal_body(g, cb, ab, cs, a_s):
@@ -1187,6 +1215,34 @@ def update_levels_preview(props, layer_id, settings):
             fill_rgb_curves(node, tables)
             found = True
     return found
+
+
+_rebuild_scenes = set()
+
+
+def update_adjustment_preview(props, layer_id, settings):
+    """Show new hue/saturation or curves settings: on the GPU right away; a node tree is rebuilt a moment later,
+    as the nodes these take depend on their settings (one rebuild for a slider drag's steps). Returns whether the
+    GPU shows them."""
+    from . import gpu_comp
+    if gpu_comp.preview_adjustment(props, layer_id, settings):
+        return True
+    scene_name = props.id_data.name
+    if scene_name in _rebuild_scenes:
+        return False
+    _rebuild_scenes.add(scene_name)
+
+    def run():
+        _rebuild_scenes.discard(scene_name)
+        scene = bpy.data.scenes.get(scene_name)
+        if scene is None:
+            return None
+        ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(scene.bpsd_props.active_psd_path))
+        if ng is not None:
+            build_psd_tree(ng, scene.bpsd_props)
+        return None
+    bpy.app.timers.register(run, first_interval=0.1)
+    return False
 
 
 def update_posterize_preview(props, layer_id, levels):
@@ -1792,9 +1848,25 @@ class _PSDBuilder:
         color, alpha = state
         fx_color = (*part.get("color", (0.0, 0.0, 0.0)), 1.0)
         k = self.math('MULTIPLY', amount, part["opacity"], y, frame, item, "Effect Opacity")
-        if part.get("mode", 'NORMAL') == 'NORMAL':
+        mode = part.get("mode", 'NORMAL')
+        if mode == 'NORMAL':
             return self.composite_normal(color, alpha, fx_color, k, y, frame, item, "Effect", unit=False)
-        blended = self.group_node(blend_group(part.get("mode", 'NORMAL')), y, frame, item, "Effect Blend",
+        if mode in EFFECT_NEUTRAL:
+            # Photoshop's special modes: the colour fades towards the neutral one, then blends at full strength
+            faded = self.new('ShaderNodeMix', self.x, y, frame, item, "Effect Neutral")
+            _set(faded, "data_type", 'RGBA')
+            self.link(k, _sock(faded.inputs, 'Factor_Float'))
+            n = EFFECT_NEUTRAL[mode]
+            _set(_sock(faded.inputs, 'A_Color'), "default_value", (n, n, n, 1.0))
+            _set(_sock(faded.inputs, 'B_Color'), "default_value", fx_color)
+            self.x += self.COLUMN
+            blended = self.group_node(blend_group(mode), y, frame, item, "Effect Blend",
+                                      Backdrop=color, Layer=_sock(faded.outputs, 'Result_Color'))
+            comp = self.group_node(effect_neutral_group(), y, frame, item, "Effect",
+                                   Backdrop=color, **{"Backdrop Alpha": alpha},
+                                   Layer=fx_color, **{"Layer Alpha": k}, Blended=blended.outputs['Color'])
+            return comp.outputs['Color'], comp.outputs['Alpha']
+        blended = self.group_node(blend_group(mode), y, frame, item, "Effect Blend",
                                   Backdrop=color, Layer=fx_color)
         comp = self.group_node(composite_group(), y, frame, item, "Effect",
                                Backdrop=color, **{"Backdrop Alpha": alpha},

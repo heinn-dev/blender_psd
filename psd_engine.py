@@ -1,4 +1,5 @@
 import copy
+import json
 import os
 import shutil
 import struct
@@ -187,6 +188,109 @@ def write_levels(layer, settings):
         raise RuntimeError("this photoshopapi version can't write levels") from e
 
 
+def hue_saturation_error(settings):
+    """Why Photoshop would refuse Hue/Saturation settings (_hue_sat_settings format), or None when they're valid."""
+    try:
+        values = [("colorization", settings["colorization"], 0), ("master", settings["master"], -100)]
+        ranges = settings["ranges"]
+        if len(ranges) != 6:
+            return f"expected 6 hue ranges, got {len(ranges)}"
+        for i, r in enumerate(ranges):
+            if any(not 0 <= int(h) <= 359 for h in r[:4]):
+                return f"the hues of range {i + 1} must be 0-359, got {r[:4]}"
+            values.append((f"range {i + 1}", r[4:7], -100))
+        for name, (h, s, l), s_min in values:
+            if not -180 <= int(h) <= 180:
+                return f"the {name} hue must be -180 to 180, got {h}"
+            if not s_min <= int(s) <= 100:
+                return f"the {name} saturation must be {s_min} to 100, got {s}"
+            if not -100 <= int(l) <= 100:
+                return f"the {name} lightness must be -100 to 100, got {l}"
+    except (KeyError, TypeError, ValueError) as e:
+        return f"malformed hue/saturation settings ({e})"
+    return None
+
+
+def write_hue_saturation(layer, settings):
+    """Apply settings (_hue_sat_settings format) to a HueSaturationLayer. Raises ValueError for values Photoshop
+    refuses."""
+    error = hue_saturation_error(settings)
+    if error:
+        raise ValueError(error)
+
+    def values(v):
+        return psapi.HueSaturationValues(int(v[0]), int(v[1]), int(v[2]))
+    try:
+        layer.colorization = values(settings["colorization"])
+        layer.master = values(settings["master"])
+        layer.ranges = [psapi.HueSaturationRange(int(r[0]), int(r[1]), int(r[2]), int(r[3]), values(r[4:7]))
+                        for r in settings["ranges"]]
+        layer.colorize = bool(settings.get("colorize", False))
+    except (AttributeError, TypeError) as e:          # read-only, without constructors, before 0.9.8
+        raise RuntimeError("this photoshopapi version can't write hue/saturation (needs 0.9.8)") from e
+
+
+# Photoshop's curves hold 2 to 19 points
+MAX_CURVE_POINTS = 19
+
+
+def curve_error(points):
+    """Why Photoshop would refuse a curve ([[input, output], ...] in 0-255), or None when it's valid."""
+    try:
+        if not 2 <= len(points) <= MAX_CURVE_POINTS:
+            return f"a curve holds 2 to {MAX_CURVE_POINTS} points, got {len(points)}"
+        last = -1
+        for x, y in points:
+            if not (0 <= int(x) <= 255 and 0 <= int(y) <= 255):
+                return f"curve points must be 0-255, got ({x}, {y})"
+            if int(x) <= last:
+                return "the inputs of a curve must increase"
+            last = int(x)
+    except (TypeError, ValueError) as e:
+        return f"malformed curve ({e})"
+    return None
+
+
+def write_curves(layer, settings):
+    """Apply {"master": points, "channels": [points, ...]} (_curves_settings format) to a CurvesLayer. Raises
+    ValueError for curves Photoshop refuses."""
+    curves = [settings.get("master") or [[0, 0], [255, 255]]] + list(settings.get("channels", []))
+    for points in curves:
+        error = curve_error(points)
+        if error:
+            raise ValueError(error)
+
+    def curve(points):
+        return [psapi.CurvePoint(int(x), int(y)) for x, y in points]
+    try:
+        layer.master = curve(curves[0])
+        layer.channels = [curve(c) for c in curves[1:]]
+    except (AttributeError, TypeError) as e:          # read-only, without constructors, before 0.9.8
+        raise RuntimeError("this photoshopapi version can't write curves (needs 0.9.8)") from e
+
+
+def write_effects(layer, edits):
+    """Apply effect edits to a layer: {"<key>|<index>": {descriptor key: value, ...}} (layer_effects.edit's
+    patches). Raises ValueError for a value photoshopapi can't set, LookupError for an effect the layer lacks."""
+    if not hasattr(layer, "set_effect_values"):
+        raise RuntimeError("this photoshopapi version can't edit effects (needs 0.9.8)")
+    for name, values in edits.items():
+        key, _, index = name.rpartition("|")
+        index = int(index)
+        patch = json.dumps(values)
+        done = [layer.set_effect_values(key, index, patch)]
+        # A file may hold a single instance both as the plain key and as the first of its list (see
+        # set_effect_enabled)
+        if index == 0 and key in _MULTI_EFFECT_KEYS:
+            done.append(layer.set_effect_values(_MULTI_EFFECT_KEYS[key], 0, patch))
+        elif index == 0:
+            alias = next((multi for multi, single in _MULTI_EFFECT_KEYS.items() if single == key), None)
+            if alias:
+                done.append(layer.set_effect_values(alias, 0, patch))
+        if not any(done):
+            raise LookupError(f"'{layer.name}' has no effect '{key}' #{index}")
+
+
 def _new_adjustment(psd_path, make_layer, above_layer_id, above_layer_path):
     """Create a layer with make_layer(bits) and write the PSD. Returns the new layer's id, unique in the file.
 
@@ -242,6 +346,34 @@ def add_levels(psd_path, settings=None, layer_name="Levels", above_layer_id=0, a
             raise RuntimeError("this photoshopapi version can't create levels layers") from e
         if settings:
             write_levels(layer, settings)
+        return layer
+    return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
+
+
+def add_hue_saturation(psd_path, settings=None, layer_name="Hue/Saturation", above_layer_id=0, above_layer_path=""):
+    """Add a hue/saturation layer (changing nothing unless settings are given), see _new_adjustment."""
+    def make(bits):
+        layer_class = getattr(psapi, f"HueSaturationLayer_{bits}")
+        try:
+            layer = layer_class(layer_name=layer_name)
+        except TypeError as e:          # photoshopapi before 0.9.8 can only read hue/saturation layers
+            raise RuntimeError("this photoshopapi version can't create hue/saturation layers (needs 0.9.8)") from e
+        if settings:
+            write_hue_saturation(layer, settings)
+        return layer
+    return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
+
+
+def add_curves(psd_path, settings=None, layer_name="Curves", above_layer_id=0, above_layer_path=""):
+    """Add a curves layer (straight curves unless settings are given), see _new_adjustment."""
+    def make(bits):
+        layer_class = getattr(psapi, f"CurvesLayer_{bits}")
+        try:
+            layer = layer_class(layer_name=layer_name)
+        except TypeError as e:          # photoshopapi before 0.9.8 can only read curves layers
+            raise RuntimeError("this photoshopapi version can't create curves layers (needs 0.9.8)") from e
+        if settings:
+            write_curves(layer, settings)
         return layer
     return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
 
@@ -869,7 +1001,7 @@ def _write_color_channels(layer, pixels, canvas_w, canvas_h):
         print(f"BPSD Write Union Error: {e}")
         return False
 
-def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None, posterize=None, levels=None, visible=None):
+def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None, posterize=None, levels=None, visible=None, hue_saturation=None, curves=None, effects=None):
     layer = get_layer(layered_file, layer_id, layer_path)
     if not layer:
         print(f"Can't save {layer_path} (ID: {layer_id}) ?")
@@ -904,6 +1036,28 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
             write_levels(layer, levels)
         except Exception as e:
             raise ValueError(f"Could not write the levels of '{layer.name}': {e}") from e
+
+    if hue_saturation is not None:
+        if not isinstance(layer, _HUE_SAT_LAYERS):
+            raise ValueError(f"Can't write hue/saturation to '{layer.name}', it is not a hue/saturation layer")
+        try:
+            write_hue_saturation(layer, hue_saturation)
+        except Exception as e:
+            raise ValueError(f"Could not write the hue/saturation of '{layer.name}': {e}") from e
+
+    if curves is not None:
+        if not isinstance(layer, _CURVES_LAYERS):
+            raise ValueError(f"Can't write curves to '{layer.name}', it is not a curves layer")
+        try:
+            write_curves(layer, curves)
+        except Exception as e:
+            raise ValueError(f"Could not write the curves of '{layer.name}': {e}") from e
+
+    if effects:
+        try:
+            write_effects(layer, effects)
+        except Exception as e:
+            raise ValueError(f"Could not write the layer style of '{layer.name}': {e}") from e
 
     if blend_mode:
         # euuoghghghh
@@ -1002,7 +1156,10 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
                                    gradient_curve=data.get('gradient_curve'),
                                    posterize=data.get('posterize'),
                                    levels=data.get('levels'),
-                                   visible=data.get('visible')):
+                                   visible=data.get('visible'),
+                                   hue_saturation=data.get('hue_saturation'),
+                                   curves=data.get('curves'),
+                                   effects=data.get('effects')):
                 count += 1
 
         if count > 0:

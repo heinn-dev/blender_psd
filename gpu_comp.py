@@ -709,6 +709,13 @@ void main() {
     if (use_back == 0) {
       fragColor = vec4(s.rgb, as_);
     }
+    else if (neutral >= 0.0) {
+      /* An effect in one of Photoshop's special modes (node_ops.EFFECT_NEUTRAL): its colour fades towards the
+         neutral colour and blends at full strength wherever there is a backdrop */
+      vec3 over = blend(mode, cb, mix(vec3(neutral), s.rgb, as_));
+      float ao = ab + as_ * (1.0 - ab);
+      fragColor = vec4((over * ab + s.rgb * as_ * (1.0 - ab)) * safe_div(1.0, ao), ao);
+    }
     else if (mode == 0) {
       float ao = as_ + ab * (1.0 - as_);
       fragColor = vec4(mix(cb, s.rgb, clamp(safe_div(as_, ao), 0.0, 1.0)), ao);
@@ -797,7 +804,8 @@ def _shader(name):
                                  uniforms=(('INT', 'op'), ('INT', 'src_kind'), ('INT', 'use_mask'),
                                            ('INT', 'use_back'), ('INT', 'mode'), ('FLOAT', 'opacity'),
                                            ('VEC4', 'solid'), ('INT', 'mask_chan'), ('IVEC4', 'mask_rect'),
-                                           ('INT', 'use_mask2'), ('INT', 'src_alpha'), ('INT', 'adj_kind')),
+                                           ('INT', 'use_mask2'), ('INT', 'src_alpha'), ('INT', 'adj_kind'),
+                                           ('FLOAT', 'neutral')),
                                  samplers=("src", "mask", "back", "lut", "mask2"))
         _shaders["mip"] = _make(_MIP)
         _shaders["copy"] = _make(_COPY)
@@ -875,7 +883,7 @@ class _Run:
         return self.tex_of(name) if name else None
 
     def draw(self, op, out, back=None, src=None, kind=SRC_IMAGE, solid=ZERO, mask=None, k=1.0, mode=0,
-             mask_chan=-1, rect=None, mask2=None, src_alpha=True, adj=None):
+             mask_chan=-1, rect=None, mask2=None, src_alpha=True, adj=None, neutral=-1.0):
         sh = _shader("main")
         dummy = _shader("dummy")
         lut, adj_kind = adj if adj is not None else (None, ADJ_NONE)
@@ -894,6 +902,7 @@ class _Run:
             sh.uniform_int("use_mask2", 1 if mask2 is not None else 0)
             sh.uniform_int("src_alpha", 1 if src_alpha else 0)
             sh.uniform_int("adj_kind", adj_kind)
+            sh.uniform_float("neutral", neutral)
             sh.uniform_sampler("src", src if src is not None else dummy)
             sh.uniform_sampler("mask", mask if mask is not None else dummy)
             sh.uniform_sampler("back", back if back is not None else dummy)
@@ -1030,7 +1039,8 @@ class _Run:
                 continue
             out = self.take()
             self.draw(OP_UNIT, out, back=cur, kind=SRC_SOLID, solid=(*o["color"], 1.0), mask=page,
-                      mask_chan=m["ch"], rect=m["rect"], k=o["k"], mode=o["mode"])
+                      mask_chan=m["ch"], rect=m["rect"], k=o["k"], mode=o["mode"],
+                      neutral=node_ops.EFFECT_NEUTRAL.get(_MODES[o["mode"]], -1.0))
             if cur is not state:
                 self.give(cur)
             cur = out

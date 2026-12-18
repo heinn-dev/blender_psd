@@ -40,6 +40,8 @@ from . import sync_prefs
 from . import layer_ops
 from . import gradient_ramp
 from . import gpu_comp
+from . import effect_props
+from . import curves_widget
 
 # Dynamic EnumProperty callbacks must keep the strings they return alive:
 # Blender holds raw pointers into them after the call, and once Python frees a
@@ -49,7 +51,19 @@ _psd_image_items = []
 _uv_map_items = []
 
 # Adjustment kinds Blender can edit and write back to the PSD
-EDITABLE_ADJUSTMENTS = {'gradient_map', 'posterize', 'levels'}
+EDITABLE_ADJUSTMENTS = {'gradient_map', 'posterize', 'levels', 'hue_saturation', 'curves'}
+
+# The Hue/Saturation values the sidebar edits: all hues, or one of Photoshop's six ranges
+HUE_SAT_CHANNELS = [
+    ('MASTER', "Master", "All hues"),
+    ('REDS', "Reds", "The red hue range"),
+    ('YELLOWS', "Yellows", "The yellow hue range"),
+    ('GREENS', "Greens", "The green hue range"),
+    ('CYANS', "Cyans", "The cyan hue range"),
+    ('BLUES', "Blues", "The blue hue range"),
+    ('MAGENTAS', "Magentas", "The magenta hue range"),
+]
+_HUE_SAT_RANGES = [c[0] for c in HUE_SAT_CHANNELS[1:]]
 
 # The levels record the sidebar edits: one of the colour channels or the composite
 LEVELS_CHANNELS = [
@@ -105,13 +119,16 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
             node_ops.update_gradient_map_preview(props, self.layer_id, self.get_gradient())
         elif self.adjustment_type == 'levels':
             node_ops.update_levels_preview(props, self.layer_id, self._adjustment_settings())
+        elif self.adjustment_type in ('hue_saturation', 'curves'):
+            node_ops.update_adjustment_preview(props, self.layer_id, self._adjustment_settings())
         else:
             node_ops.update_posterize_preview(props, self.layer_id, self.posterize_levels)
 
     # Adjustment layers: photoshopapi's type name ("hue_saturation", "curves", ...)
     # and, for the kinds it decodes, the settings as JSON (psd_engine._adjustment_info).
     # Gradient maps are editable through get_gradient() / set_gradient(), posterize through posterize_levels,
-    # levels through the levels_* properties (the record of levels_channel).
+    # levels through the levels_* properties (the record of levels_channel), hue/saturation through the hs_*
+    # properties and curves through curves_widget.
     adjustment_type: bpy.props.StringProperty() # type: ignore
     adjustment_data: bpy.props.StringProperty(update=update_adjustment_data) # type: ignore
     is_adjustment_dirty: bpy.props.BoolProperty(default=False) # type: ignore
@@ -120,6 +137,10 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     fill_opacity: bpy.props.FloatProperty(default=1.0, min=0.0, max=1.0) # type: ignore
     # The layer style as JSON (layer_effects.decode), empty when no effect is switched on
     effects: bpy.props.StringProperty() # type: ignore
+    # Effect settings changed in the sidebar and not saved yet: {"<key>|<index>": {descriptor key: value}}
+    effect_edits: bpy.props.StringProperty() # type: ignore
+    # One per effect the sidebar can edit, filled when the PSD is read
+    effect_editors: bpy.props.CollectionProperty(type=effect_props.BPSD_EffectEdit) # type: ignore
 
     def get_effects(self):
         """The layer's effects as layer_effects.decode gives them, None when it has none."""
@@ -127,6 +148,24 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
             return json.loads(self.effects) if self.effects else None
         except ValueError:
             return None
+
+    def get_effect_edits(self):
+        """The effect edits waiting to be saved (see effect_edits), None when there are none."""
+        try:
+            return json.loads(self.effect_edits) or None if self.effect_edits else None
+        except ValueError:
+            return None
+
+    def edit_effect(self, key, index, field, value):
+        """Set a named field of one of the layer's effects (layer_effects.edit): the preview shows it right away,
+        the next save writes it to the PSD."""
+        effects, patch = layer_effects.edit(self.get_effects(), key, index, field, value)
+        edits = self.get_effect_edits() or {}
+        edits.setdefault(f"{key}|{index}", {}).update(patch)
+        self.effect_edits = json.dumps(edits, separators=(',', ':'))
+        self.effects = json.dumps(effects, separators=(',', ':'))
+        self.is_property_dirty = True
+        fx_preview.settings_changed(bpy.context.scene)
 
     def _adjustment_settings(self):
         try:
@@ -216,6 +255,112 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     levels_output_white: bpy.props.IntProperty(
         name="Output White", description="Lightest output level", min=0, max=255,
         get=lambda self: self._get_levels("output_white"), set=lambda self, v: self._set_levels("output_white", v),
+    ) # type: ignore
+
+    hs_channel: bpy.props.EnumProperty(
+        name="Edit", description="The hues the sliders adjust", items=HUE_SAT_CHANNELS, default='MASTER',
+    ) # type: ignore
+
+    def _hue_sat(self):
+        return self._adjustment_settings() if self.adjustment_type == 'hue_saturation' else None
+
+    def _hs_record(self, settings):
+        """(record, offset of hue/saturation/lightness in it) of the hues shown."""
+        if self.hs_channel == 'MASTER':
+            return settings["master"], 0
+        return settings["ranges"][_HUE_SAT_RANGES.index(self.hs_channel)], 4
+
+    def _get_hs(self, i):
+        settings = self._hue_sat()
+        if settings is None:
+            return 0
+        record, offset = self._hs_record(settings)
+        return int(record[offset + i])
+
+    def _set_hs(self, i, value):
+        settings = self._hue_sat()
+        if settings is None:
+            return
+        record, offset = self._hs_record(settings)
+        if int(record[offset + i]) == int(value):
+            return
+        record[offset + i] = int(value)
+        self.adjustment_data = json.dumps(settings, separators=(',', ':'))
+
+    hs_hue: bpy.props.IntProperty(
+        name="Hue", description="Shifts the hues around the color wheel, in degrees", min=-180, max=180,
+        get=lambda self: self._get_hs(0), set=lambda self, v: self._set_hs(0, v),
+    ) # type: ignore
+    hs_saturation: bpy.props.IntProperty(
+        name="Saturation", min=-100, max=100,
+        get=lambda self: self._get_hs(1), set=lambda self, v: self._set_hs(1, v),
+    ) # type: ignore
+    hs_lightness: bpy.props.IntProperty(
+        name="Lightness", min=-100, max=100,
+        get=lambda self: self._get_hs(2), set=lambda self, v: self._set_hs(2, v),
+    ) # type: ignore
+
+    def _set_hue_sat(self, key, value):
+        settings = self._hue_sat()
+        if settings is None or settings.get(key) == value:
+            return
+        settings[key] = value
+        self.adjustment_data = json.dumps(settings, separators=(',', ':'))
+
+    hs_colorize: bpy.props.BoolProperty(
+        name="Colorize", description="Tint the image with one hue instead of adjusting its hues",
+        get=lambda self: bool((self._hue_sat() or {}).get("colorize", False)),
+        set=lambda self, v: self._set_hue_sat("colorize", bool(v)),
+    ) # type: ignore
+
+    def _get_colorization(self, i):
+        values = (self._hue_sat() or {}).get("colorization", [0, 25, 0])
+        # The hue is stored from -180 to 180, Photoshop shows it from 0 to 360
+        return int(values[0]) % 360 if i == 0 else int(values[i])
+
+    def _set_colorization(self, i, value):
+        settings = self._hue_sat()
+        if settings is None:
+            return
+        values = list(settings.get("colorization", [0, 25, 0]))
+        values[i] = (int(value) if int(value) <= 180 else int(value) - 360) if i == 0 else int(value)
+        self._set_hue_sat("colorization", values)
+
+    hs_colorize_hue: bpy.props.IntProperty(
+        name="Hue", description="The hue to tint with, in degrees", min=0, max=360,
+        get=lambda self: self._get_colorization(0), set=lambda self, v: self._set_colorization(0, v),
+    ) # type: ignore
+    hs_colorize_saturation: bpy.props.IntProperty(
+        name="Saturation", min=0, max=100,
+        get=lambda self: self._get_colorization(1), set=lambda self, v: self._set_colorization(1, v),
+    ) # type: ignore
+    hs_colorize_lightness: bpy.props.IntProperty(
+        name="Lightness", min=-100, max=100,
+        get=lambda self: self._get_colorization(2), set=lambda self, v: self._set_colorization(2, v),
+    ) # type: ignore
+
+    def _get_hs_range(self):
+        settings = self._hue_sat()
+        if settings is None or self.hs_channel == 'MASTER':
+            return [0, 0, 0, 0]
+        return [int(h) for h in self._hs_record(settings)[0][:4]]
+
+    def _set_hs_range(self, value):
+        settings = self._hue_sat()
+        if settings is None or self.hs_channel == 'MASTER':
+            return
+        record = self._hs_record(settings)[0]
+        hues = [int(h) % 360 for h in value]
+        if record[:4] == hues:
+            return
+        record[:4] = hues
+        self.adjustment_data = json.dumps(settings, separators=(',', ':'))
+
+    hs_range: bpy.props.IntVectorProperty(
+        name="Range", size=4, min=0, max=359,
+        description="The hues the range adjusts, in degrees: fully from the second to the third, fading in from the "
+                    "first and out towards the fourth",
+        get=lambda self: self._get_hs_range(), set=lambda self, v: self._set_hs_range(v),
     ) # type: ignore
 
     def get_gradient(self):
@@ -741,6 +886,10 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
             item.fill_opacity = node.get('fill_opacity', 1.0)
             effects = node.get('effects')
             item.effects = json.dumps(effects, separators=(',', ':')) if effects else ''
+            for entry in (effects or {}).get("listing") or []:
+                if "settings" in entry:
+                    editor = item.effect_editors.add()
+                    editor.key, editor.index, editor.kind = entry["key"], entry["index"], entry["kind"]
             item.adjustment_type = node.get('adjustment_type', '')
             adjustment_data = node.get('adjustment_data')
             item.adjustment_data = json.dumps(adjustment_data, separators=(',', ':')) if adjustment_data else ''
@@ -989,6 +1138,7 @@ def ps_status_check():
 
 
 classes = (
+    effect_props.BPSD_EffectEdit,
     BPSDPreferences,
     BPSD_LayerItem,
     gradient_editor.BPSD_GradientCurve,
@@ -1004,6 +1154,8 @@ classes = (
     ui_ops.BPSD_OT_add_gradient_map,
     ui_ops.BPSD_OT_add_posterize,
     ui_ops.BPSD_OT_add_levels,
+    ui_ops.BPSD_OT_add_curves,
+    ui_ops.BPSD_OT_add_hue_saturation,
     gradient_editor.BPSD_OT_open_gradient_editor,
     gradient_editor.BPSD_OT_gradient_editor,
     ui_ops.BPSD_OT_clean_orphans,
@@ -1143,6 +1295,7 @@ def register():
     bpy.app.timers.register(ps_status_check, persistent=True)
     fx_preview.register()
     gradient_ramp.register()
+    curves_widget.register()
     stack_undo.register()
     gpu_comp.register()
     bpy.app.handlers.load_post.append(bpsd_load_post_handler)
@@ -1174,6 +1327,7 @@ def unregister():
 
     gradient_editor.shutdown()
     gradient_ramp.unregister()
+    curves_widget.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 

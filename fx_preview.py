@@ -560,6 +560,24 @@ def _put(px, chans, rect, maps):
         px[h - y1:h - y0, x0:x1, CHANNELS.index(c)] = m[::-1]
 
 
+# What each page's pixels hold (its PAGE_SIG), by image name, kept out of undo: undo and redo bring an image's
+# properties back but not its pixels (Blender keeps image buffers through undo), so afterwards the pages are told
+# again what they hold and the watcher re-bakes those whose settings came back different.
+_held = {}
+
+
+def _restore_page_sigs():
+    for img in bpy.data.images:
+        if not img.get(PAGE_TAG):
+            continue
+        held = _held.get(img.name)
+        if held is None or not img.has_data:
+            if PAGE_SIG in img:
+                del img[PAGE_SIG]
+        elif img.get(PAGE_SIG) != held:
+            img[PAGE_SIG] = held
+
+
 def _write_page(props, p, members):
     name = page_name(props, p)
     sig = _page_sig(members)
@@ -579,6 +597,7 @@ def _write_page(props, p, members):
     ui_ops._set_colorspace(img, 'Non-Color')
     img.pixels.foreach_set(px.ravel())
     img[PAGE_SIG] = sig
+    _held[img.name] = sig
     img[PAGE_TAG] = True
     img["psd_path"] = props.active_psd_path
     return img
@@ -598,7 +617,7 @@ def _patch_page(props, p, members, keys):
         if key in keys:
             _put(px, chans, rect, maps)
     img.pixels.foreach_set(buf)
-    img[PAGE_SIG] = _page_sig(members)
+    img[PAGE_SIG] = _held[img.name] = _page_sig(members)
 
 
 def set_windows(ng, windows):
@@ -648,6 +667,32 @@ def refresh_effects(props, ng, only=None):
 
 
 refresh_bevels = refresh_effects
+
+_settings_pending = set()
+
+
+def settings_changed(scene):
+    """Effect settings were edited in the sidebar: re-bake what changed a moment later, once for all the steps
+    of a slider drag that arrive in between."""
+    name = scene.name
+    if name in _settings_pending:
+        return
+    _settings_pending.add(name)
+
+    def run():
+        _settings_pending.discard(name)
+        scene = bpy.data.scenes.get(name)
+        if scene is None:
+            return None
+        props = scene.bpsd_props
+        ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
+        refresh_effects(props, ng, only=[])
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type in ('VIEW_3D', 'IMAGE_EDITOR'):
+                    area.tag_redraw()
+        return None
+    bpy.app.timers.register(run, first_interval=0.0)
 
 
 def live_refresh(props, ng, indices):
@@ -710,6 +755,10 @@ _check_all = [False]
 def request_refresh():
     """Have the watcher re-check every layer with effects (after undo/redo, which changes pixels without an operator
     landing in the redo list)."""
+    try:
+        _restore_page_sigs()
+    except Exception as e:
+        print(f"BPSD: Could not check the effect maps after the undo: {e}")
     _check_all[0] = True
 
 
@@ -891,6 +940,7 @@ def _sync_page_sigs(*_args):
     """After loading a .blend: a page holds what was packed, which an autosave may have caught out of date."""
     _W.stroke = False
     _W.targets = set()
+    _held.clear()
     for img in bpy.data.images:
         if img.get(PAGE_TAG):
             if PACKED_SIG in img and img.packed_file is not None:

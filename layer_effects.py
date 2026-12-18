@@ -1,4 +1,4 @@
-"""Layer effects (layer styles) as read from the PSD, for the sidebar and the node preview. Read only.
+"""Layer effects (layer styles) as read from the PSD, for the sidebar and the node preview, and edits to them.
 
 photoshopapi hands over the layer's object based effects descriptor as JSON (Layer.effects_json, 0.9.5+), in
 the descriptor's to_json form. `read()` turns it into plain settings:
@@ -21,6 +21,12 @@ Photoshop stores a layer with several instances of an effect (two strokes, say) 
 
 `read_global_light()` reads the document's global light angle and altitude from the file's image resources,
 which photoshopapi skips. Effects with "use global light" on take their angle and altitude from there.
+
+Editing: each listing entry of a kind with named fields also carries its "settings" (switched on or not) and
+"keys", the descriptor keys it has (colours only when they are RGB). `edit()` sets one named field (`FIELDS`) and
+returns the descriptor values to write with it, which psd_engine.write_effects (photoshopapi's
+Layer.set_effect_values) and push_layers.jsx apply to the PSD. Contours, gradients, patterns and the document's
+global light can't be edited.
 """
 
 import colorsys
@@ -261,6 +267,11 @@ def named(effect):
     return effect
 
 
+def _keys(d):
+    """The descriptor keys an effect has that edit() can write: colours only when they are RGB."""
+    return sorted(k for k, v in d.items() if not isinstance(v, (dict, list)) or (isinstance(v, dict) and "Rd" in v))
+
+
 def decode(effects_json):
     """The plain settings (see the module docstring) of a Layer.effects_json string, None if the layer has no
     effect switched on."""
@@ -281,7 +292,11 @@ def decode(effects_json):
             effect = _effect(kind, d)
             # 'enab' is the effect's own eye in the Layers panel
             enabled = bool(d.get("enab", False))
-            listing.append({"kind": kind, "key": key, "index": index, "enabled": enabled, "summary": summary(effect)})
+            entry = {"kind": kind, "key": key, "index": index, "enabled": enabled, "summary": summary(effect)}
+            if kind in _NAMED:
+                entry["settings"] = effect
+                entry["keys"] = _keys(d)
+            listing.append(entry)
             if enabled:
                 effects.append(effect)
     if not listing:
@@ -356,3 +371,112 @@ def read_global_light(path):
     except (OSError, struct.error) as e:
         print(f"BPSD: Could not read the global light of {path}: {e}")
     return angle, altitude
+
+
+# --- editing ------------------------------------------------------------------------------------------------------
+
+# The addon's blend mode names -> Photoshop's enum values
+BLEND_ENUMS = {name: enum for enum, name in BLEND_MODES.items()}
+
+
+def _pct(v):
+    return round(float(v) * 100.0, 6)
+
+
+def _rgb(c):
+    r, g, b = (min(max(float(x), 0.0), 1.0) for x in c[:3])
+    return {"Rd": r * 255.0, "Grn": g * 255.0, "Bl": b * 255.0}
+
+
+def _choice(table):
+    """An encoder for an enum: the addon's name -> Photoshop's value, from a decoding table."""
+    reverse = {name: enum for enum, name in table.items()}
+
+    def encode(value):
+        if value not in reverse:
+            raise ValueError(f"unknown value {value!r}, expected one of {sorted(reverse)}")
+        return reverse[value]
+    return encode
+
+
+_blend = _choice(BLEND_MODES)
+_LIGHT = {"use_global_light": ("uglg", bool), "angle": ("lagl", float)}
+_SHADOW = {"mode": ("Md", _blend), "color": ("Clr", _rgb), "opacity": ("Opct", _pct), **_LIGHT,
+           "distance": ("Dstn", float), "size": ("blur", float), "noise": ("Nose", _pct),
+           "antialias": ("AntA", bool)}
+_GLOW = {"mode": ("Md", _blend), "color": ("Clr", _rgb), "opacity": ("Opct", _pct),
+         "technique": ("GlwT", _choice(GLOW_TECHNIQUES)), "size": ("blur", float), "range": ("Inpr", _pct),
+         "jitter": ("ShdN", _pct), "noise": ("Nose", _pct), "antialias": ("AntA", bool)}
+
+# kind -> named field ("highlight.mode" for a nested one) -> (descriptor key, encoder of the field's value)
+FIELDS = {
+    "drop_shadow": {**_SHADOW, "spread": ("Ckmt", _pct), "knocks_out": ("layerConceals", bool)},
+    "inner_shadow": {**_SHADOW, "choke": ("Ckmt", _pct)},
+    "outer_glow": {**_GLOW, "spread": ("Ckmt", _pct)},
+    "inner_glow": {**_GLOW, "choke": ("Ckmt", _pct), "source": ("glwS", _choice({"SrcC": "center", "SrcE": "edge"}))},
+    "stroke": {"position": ("Styl", _choice(STROKE_POSITIONS)), "mode": ("Md", _blend), "opacity": ("Opct", _pct),
+               "size": ("Sz", float), "color": ("Clr", _rgb), "overprint": ("overprint", bool)},
+    "bevel_emboss": {
+        "style": ("bvlS", _choice(BEVEL_STYLES)), "technique": ("bvlT", _choice(BEVEL_TECHNIQUES)),
+        "depth": ("srgR", _pct), "direction": ("bvlD", _choice({"In": "up", "Out": "down"})),
+        "size": ("blur", float), "soften": ("Sftn", float), **_LIGHT, "altitude": ("Lald", float),
+        "antialias_gloss": ("antialiasGloss", bool),
+        "highlight.mode": ("hglM", _blend), "highlight.color": ("hglC", _rgb), "highlight.opacity": ("hglO", _pct),
+        "shadow.mode": ("sdwM", _blend), "shadow.color": ("sdwC", _rgb), "shadow.opacity": ("sdwO", _pct),
+    },
+}
+
+
+def entry_of(effects, key, index):
+    """The listing entry of the effect at key and index, None if the style has no such effect."""
+    for entry in (effects or {}).get("listing") or []:
+        if entry.get("key") == key and entry.get("index") == index:
+            return entry
+    return None
+
+
+def can_edit(entry, field):
+    """Whether edit() can set field of the effect: a named field whose descriptor key the effect has."""
+    spec = FIELDS.get(entry.get("kind"), {}).get(field)
+    return spec is not None and "settings" in entry and spec[0] in entry.get("keys", ())
+
+
+def get_field(settings, field):
+    head, _, tail = field.partition(".")
+    value = settings.get(head)
+    return value.get(tail) if tail and isinstance(value, dict) else value
+
+
+def _set_field(settings, field, value):
+    head, _, tail = field.partition(".")
+    if tail:
+        settings[head] = dict(settings.get(head) or {}, **{tail: value})
+    else:
+        settings[head] = value
+
+
+def edit(effects, key, index, field, value):
+    """Set a named field of the effect at key and index: (the effects with it set, {descriptor key: value} to write
+    to the PSD). Both the listing entry and, for an effect that is on, the drawn settings change. Raises KeyError
+    for an effect or field that can't be edited, ValueError for a value its field doesn't take."""
+    effects = json.loads(json.dumps(effects))            # a copy: the caller's dict stays as it was
+    entry = entry_of(effects, key, index)
+    if entry is None:
+        raise KeyError(f"no effect {key} #{index}")
+    if not can_edit(entry, field):
+        raise KeyError(f"{field} of {entry.get('kind')} can't be edited")
+    descriptor_key, encode = FIELDS[entry["kind"]][field]
+    if field.endswith("color"):
+        value = [float(x) for x in value[:3]]
+    patch = {descriptor_key: encode(value)}
+
+    # The effect that is on and drawn: the one at the same place among the switched on effects
+    switched_on = [e for e in effects["listing"] if e["enabled"]]
+    position = next((i for i, e in enumerate(switched_on) if e is entry), None)
+    _set_field(entry["settings"], field, value)
+    entry["summary"] = summary(entry["settings"])
+    if position is not None and position < len(effects.get("effects", [])):
+        drawn = named(effects["effects"][position])
+        _set_field(drawn, field, value)
+        effects["effects"][position] = drawn
+    return effects, patch

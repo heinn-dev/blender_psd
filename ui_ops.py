@@ -885,11 +885,13 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
             item.is_adjustment_dirty = False
             item.is_visibility_dirty = False
             item.psd_is_visible = item.is_visible
+            item.effect_edits = ""
         elif (item.layer_id, item.path) in prop_keys:
             item.is_property_dirty = False
             item.is_adjustment_dirty = False
             item.is_visibility_dirty = False
             item.psd_is_visible = item.is_visible
+            item.effect_edits = ""
 
 
 def perform_save_images(context, psd_path, images, property_items=None, force=False, allow_push=True):
@@ -918,6 +920,18 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
             return json.loads(item.adjustment_data)
         except ValueError:
             return None
+
+    def pending_settings(item, kind):
+        """The settings of a hue/saturation or curves layer edited in Blender."""
+        if item is None or not item.is_adjustment_dirty or item.adjustment_type != kind or not item.adjustment_data:
+            return None
+        try:
+            return json.loads(item.adjustment_data)
+        except ValueError:
+            return None
+
+    def pending_effects(item):
+        return item.get_effect_edits() if item is not None else None
 
     def pending_curve(item):
         # The editor's curve goes into the layer's XMP along with the gradient it was fitted to
@@ -983,6 +997,9 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
             'gradient_curve': pending_curve(item),
             'posterize': pending_posterize(item),
             'levels': pending_levels(item),
+            'hue_saturation': pending_settings(item, 'hue_saturation'),
+            'curves': pending_settings(item, 'curves'),
+            'effects': pending_effects(item),
         })
         valid_images.append(img)
     
@@ -1011,6 +1028,9 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 'gradient_curve': pending_curve(item),
                 'posterize': pending_posterize(item),
                 'levels': pending_levels(item),
+                'hue_saturation': pending_settings(item, 'hue_saturation'),
+                'curves': pending_settings(item, 'curves'),
+                'effects': pending_effects(item),
             })
             valid_prop_items.append(item)
 
@@ -1407,6 +1427,30 @@ class BPSD_OT_add_levels(_AddAdjustmentLayer, bpy.types.Operator):
 
     def execute(self, context):
         return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_levels(
+            path, None, self.layer_name, above_id, above_path))
+
+
+class BPSD_OT_add_curves(_AddAdjustmentLayer, bpy.types.Operator):
+    bl_idname = "bpsd.add_curves"
+    bl_label = "Add Curves"
+    bl_description = "Add a curves layer to the PSD above the active layer (at the top if none is active)"
+
+    layer_name: bpy.props.StringProperty(name="Name", default="Curves") # type: ignore
+
+    def execute(self, context):
+        return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_curves(
+            path, None, self.layer_name, above_id, above_path))
+
+
+class BPSD_OT_add_hue_saturation(_AddAdjustmentLayer, bpy.types.Operator):
+    bl_idname = "bpsd.add_hue_saturation"
+    bl_label = "Add Hue/Saturation"
+    bl_description = "Add a hue/saturation layer to the PSD above the active layer (at the top if none is active)"
+
+    layer_name: bpy.props.StringProperty(name="Name", default="Hue/Saturation") # type: ignore
+
+    def execute(self, context):
+        return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_hue_saturation(
             path, None, self.layer_name, above_id, above_path))
 
 

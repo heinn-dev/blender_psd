@@ -9,6 +9,8 @@ from . import layer_effects
 from . import fx_preview
 from . import layer_ops
 from . import gradient_ramp
+from . import curves_widget
+from . import effect_props
 
 ADJUSTMENT_ICONS = {
     'hue_saturation': 'MOD_HUE_SATURATION',
@@ -34,31 +36,50 @@ def get_icon(item):
 
 # --- the selected layer -----------------------------------------------------------------------------------------
 
-def _group(row):
-    """Buttons that belong together, joined like the Reload / Close / Sync row; groups sit a little apart."""
-    return row.row(align=True)
+# Toolbars are packed pills: each group of buttons a joined row ("pill"), the pills of a toolbar PILL_GAP apart.
+# A separator inside one joined row splits it into pills that keep their rounded ends; a plain row would put
+# Blender's own gap between them (about 15 px at UI scale 1.25), and a separator under ~0.15 joins them again.
+PILL_GAP = 0.35
+ARROW_UNITS = 0.6           # a dropdown arrow, joined to its button
+PAIR = 1 + ARROW_UNITS      # a button with its dropdown arrow
 
 
-def _dropdown(group, menu):
+def _pills(row, widths):
+    """Pills of the given widths in units. Fixed widths keep them from stretching in a wide sidebar: an icon-only
+    button one unit wide never stretches, but the arrow's sub-row would."""
+    bar = row.row(align=True)
+    pills = []
+    for i, units in enumerate(widths):
+        if i:
+            bar.separator(factor=PILL_GAP)
+        pill = bar.row(align=True)
+        pill.ui_units_x = units
+        pills.append(pill)
+    return pills
+
+
+def _dropdown(pill, menu):
     """A narrow dropdown arrow, joined to the button before it so the two read as one."""
-    sub = group.row(align=True)
-    sub.ui_units_x = 0.75
+    sub = pill.row(align=True)
+    sub.ui_units_x = ARROW_UNITS
     sub.menu(menu, text="", icon='DOWNARROW_HLT')
 
 
 def draw_layer_toolbar(layout, props, item):
+    """The name, then clipping / mask / style as packed pills; "stencil from layer" last, at Blender's own gap
+    (painting, not the PSD), like the stencil button of the Layers toolbar."""
     row = layout.row()
     row.prop(item, "name", text="", icon=get_icon(item))
-    g = _group(row)
-    g.enabled = item.layer_type in {'LAYER', 'SMART'} or (props.active_is_mask and item.has_mask)
-    g.operator("bpsd.stencil_from_layer", text="", icon='SELECT_SET')
-    _dropdown(g, "BPSD_MT_stencil_from_layer")
-    _group(row).operator("bpsd.set_clipping_mask", text="", icon='TRACKING_FORWARDS', depress=item.is_clipping_mask)
+    clip, mask, style = _pills(row, (1, PAIR, 1))
+    clip.operator("bpsd.set_clipping_mask", text="", icon='TRACKING_FORWARDS', depress=item.is_clipping_mask)
     mask_on = props.active_is_mask and item.has_mask and not props.stencil_is_target
-    g = _group(row)
-    g.operator("bpsd.mask_button", text="", icon='MOD_MASK', depress=mask_on)
-    _dropdown(g, "BPSD_MT_layer_mask")
-    _group(row).menu("BPSD_MT_layer_style", text="", icon='SHADERFX')
+    mask.operator("bpsd.mask_button", text="", icon='MOD_MASK', depress=mask_on)
+    _dropdown(mask, "BPSD_MT_layer_mask")
+    style.menu("BPSD_MT_layer_style", text="", icon='SHADERFX')
+    (stencil,) = _pills(row, (PAIR,))
+    stencil.enabled = item.layer_type in {'LAYER', 'SMART'} or (props.active_is_mask and item.has_mask)
+    stencil.operator("bpsd.stencil_from_layer", text="", icon='SELECT_SET')
+    _dropdown(stencil, "BPSD_MT_stencil_from_layer")
 
 
 def draw_layer_panel(layout, props, item):
@@ -112,7 +133,31 @@ def draw_levels(col, item):
 
 
 
-ADJUSTMENT_LABELS = {'gradient_map': "Gradient Map", 'levels': "Levels", 'posterize': "Posterize"}
+# Whether an effect's settings start folded (Blender then keeps each sub-panel's state per kind)
+EFFECT_SETTINGS_CLOSED = True
+
+ADJUSTMENT_LABELS = {'gradient_map': "Gradient Map", 'levels': "Levels", 'posterize': "Posterize",
+                     'hue_saturation': "Hue/Saturation", 'curves': "Curves"}
+
+
+def draw_hue_saturation(col, item):
+    """A hue/saturation layer's settings, laid out like Photoshop's."""
+    col.prop(item, "hs_colorize")
+    sub = col.column(align=True)
+    if item.hs_colorize:
+        sub.prop(item, "hs_colorize_hue", slider=True)
+        sub.prop(item, "hs_colorize_saturation", slider=True)
+        sub.prop(item, "hs_colorize_lightness", slider=True)
+        return
+    col.prop(item, "hs_channel", text="")
+    sub = col.column(align=True)
+    sub.prop(item, "hs_hue", slider=True)
+    sub.prop(item, "hs_saturation", slider=True)
+    sub.prop(item, "hs_lightness", slider=True)
+    if item.hs_channel != 'MASTER':
+        sub = col.column(align=True)
+        sub.label(text="Range (degrees)")
+        sub.row(align=True).prop(item, "hs_range", text="")
 
 
 def draw_adjustment(layout, props, item, visualized):
@@ -131,6 +176,10 @@ def draw_adjustment(layout, props, item, visualized):
         col.prop(item, "posterize_levels", slider=True)
     elif item.adjustment_type == 'levels' and item.adjustment_data:
         draw_levels(col, item)
+    elif item.adjustment_type == 'hue_saturation' and item.adjustment_data:
+        draw_hue_saturation(col, item)
+    elif item.adjustment_type == 'curves' and item.adjustment_data:
+        curves_widget.draw(col, props, item)
     else:
         col.label(text="Edited in Photoshop only", icon='INFO')
     if visualized:
@@ -183,7 +232,8 @@ def _effect_rows(item):
 
 
 def draw_layer_effects(layout, props, item):
-    """The layer style: each effect with its own eye, details in the name's tooltip."""
+    """The layer style: each effect with its own eye and, for the effects the preview draws, its settings in a
+    sub-panel (effect_props), details in the name's tooltip."""
     effects = item.get_effects()
     if not effects and item.fill_opacity >= 0.999:
         return
@@ -203,8 +253,16 @@ def draw_layer_effects(layout, props, item):
     hidden = not effects.get("visible", True)
     drawn = fx_preview.drawn_effect_dicts(props, item)
     any_drawn = False
+    editors = {(e.key, e.index): e for e in item.effect_editors}
     for entry, settings in _effect_rows(item):
-        row = col.row(align=True)
+        editor = editors.get((entry["key"], entry["index"]))
+        sub_body = None
+        if editor is not None and "settings" in entry:
+            # Open or closed per kind, across layers
+            row, sub_body = col.panel(f"BPSD_fx_{entry['kind']}_{entry['index']}",
+                                      default_closed=EFFECT_SETTINGS_CLOSED)
+        else:
+            row = col.row(align=True)
         row.active = entry["enabled"] and not hidden
         eye = row.operator("bpsd.toggle_effect", text="", emboss=False,
                            icon='HIDE_OFF' if entry["enabled"] else 'HIDE_ON')
@@ -231,6 +289,10 @@ def draw_layer_effects(layout, props, item):
             warn = row.row(align=True)
             warn.alignment = 'RIGHT'
             warn.label(text="", icon='ERROR')
+        if sub_body is not None:
+            box = sub_body.box()
+            box.active = entry["enabled"] and not hidden
+            effect_props.draw(box, props, editor, entry)
     if any_drawn:
         body.prop(props, "bevel_live", text="Live While Painting")
 
@@ -303,27 +365,27 @@ def draw_layer_tools(col, props, item, visualized):
 # --- the panel ----------------------------------------------------------------------------------------------------
 
 def draw_layers_header(layout, props):
-    """"Layers", the stack's toolbar, then the stencil button (kept apart: it is about painting, not the PSD)."""
+    """"Layers" and the stack's toolbar as packed pills, then the stencil button at the right edge (kept apart: it
+    is about painting, not the PSD)."""
     from . import paint_mask_ops
-    # A split gives the label its own share: in one row the buttons squeezed it to "Lay..."
-    split = layout.split(factor=0.24)
-    split.label(text="Layers")
-    row = split.row()
-    g = _group(row)
-    g.operator("bpsd.move_layer", text="", icon='TRIA_UP').direction = 'UP'
-    g.operator("bpsd.move_layer", text="", icon='TRIA_DOWN').direction = 'DOWN'
-    g = _group(row)
-    g.operator("bpsd.add_layer", text="", icon='ADD').kind = 'LAYER'
-    _dropdown(g, "BPSD_MT_add_layer")
-    _group(row).operator("bpsd.delete_layer", text="", icon='TRASH')
-    g = _group(row)
-    g.operator("bpsd.group_layer", text="", icon='NEWFOLDER')
-    g.menu("BPSD_MT_move_to_group", text="", icon='FILE_PARENT')
-    row.separator(factor=1.0)
-    has_stencil = paint_mask_ops.stencil_image() is not None
-    g = _group(row)
-    g.operator("bpsd.stencil_button", text="", icon='SELECT_SET', depress=has_stencil)
-    _dropdown(g, "BPSD_MT_new_stencil")
+    row = layout.row()
+    left = row.row()
+    left.alignment = 'LEFT'         # the label and pills at their own widths: nothing squeezes "Layers"
+    left.label(text="Layers")
+    order, add, group, delete = _pills(left, (2, PAIR, PAIR, 1))
+    order.operator("bpsd.move_layer", text="", icon='TRIA_UP').direction = 'UP'
+    order.operator("bpsd.move_layer", text="", icon='TRIA_DOWN').direction = 'DOWN'
+    add.operator("bpsd.add_layer", text="", icon='ADD').kind = 'LAYER'
+    _dropdown(add, "BPSD_MT_add_layer")
+    group.operator("bpsd.group_layer", text="", icon='NEWFOLDER')
+    _dropdown(group, "BPSD_MT_move_to_group")
+    delete.operator("bpsd.delete_layer", text="", icon='TRASH')
+    right = row.row()
+    right.alignment = 'RIGHT'
+    (stencil,) = _pills(right, (PAIR,))
+    stencil.operator("bpsd.stencil_button", text="", icon='SELECT_SET',
+                     depress=paint_mask_ops.stencil_image() is not None)
+    _dropdown(stencil, "BPSD_MT_new_stencil")
 
 
 class BPSD_PT_main_panel(bpy.types.Panel):

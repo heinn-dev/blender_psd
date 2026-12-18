@@ -167,6 +167,17 @@ def _layer_spec(update):
     if update.get("levels"):
         spec["levels"] = update["levels"]
 
+    # Hue/saturation and curves settings (psd_engine._hue_sat_settings / _curves_settings), likewise
+    if update.get("hue_saturation"):
+        spec["hue_saturation"] = update["hue_saturation"]
+    if update.get("curves"):
+        spec["curves"] = update["curves"]
+
+    # Effect edits ({"<key>|<index>": {descriptor key: value}}, see psd_engine.write_effects): the JSX patches
+    # the layer's effects in Photoshop
+    if update.get("effects"):
+        spec["effects"] = update["effects"]
+
     return spec, needs_image
 
 

@@ -557,6 +557,200 @@ function bpsdApplyLevels(layer, lv) {
     executeAction(sid("set"), desc, DialogModes.NO);
 }
 
+/*
+ * Set the hue/saturation of a hue/saturation layer. hs is psd_engine._hue_sat_settings' format: colorize,
+ * colorization and master as [hue, saturation, lightness], six ranges as [falloff start, range start,
+ * range end, falloff end, hue, saturation, lightness]. Photoshop's action carries either the adjustment or
+ * the colorization, so a colorized layer is set twice: its adjustment first, then the colorization on top.
+ */
+function bpsdApplyHueSaturation(layer, hs) {
+    function clampInt(v, lo, hi) { return Math.max(lo, Math.min(hi, Math.round(Number(v)))); }
+    // Hues are -180..180 as the file stores them; Colorize's hue goes to Photoshop as 0..360 (it turns -90 into
+    // 0, not 270), and the file then stores 270 as -90 again.
+    function values(d, v, satMin, colorize) {
+        var hue = clampInt(v[0], -180, 180);
+        if (colorize && hue < 0) hue += 360;
+        d.putInteger(sid("hue"), hue);
+        d.putInteger(sid("saturation"), clampInt(v[1], satMin, 100));
+        d.putInteger(sid("lightness"), clampInt(v[2], -100, 100));
+        return d;
+    }
+    function set(colorize) {
+        var list = new ActionList();
+        if (colorize) {
+            list.putObject(sid("hueSatAdjustmentV2"), values(new ActionDescriptor(), hs.colorization, 0, true));
+        } else {
+            list.putObject(sid("hueSatAdjustmentV2"), values(new ActionDescriptor(), hs.master, -100));
+            for (var i = 0; i < hs.ranges.length; i++) {
+                var r = hs.ranges[i];
+                var d = new ActionDescriptor();
+                d.putInteger(sid("localRange"), i + 1);
+                d.putInteger(sid("beginRamp"), clampInt(r[0], 0, 359));
+                d.putInteger(sid("beginSustain"), clampInt(r[1], 0, 359));
+                d.putInteger(sid("endSustain"), clampInt(r[2], 0, 359));
+                d.putInteger(sid("endRamp"), clampInt(r[3], 0, 359));
+                list.putObject(sid("hueSatAdjustmentV2"), values(d, r.slice(4), -100));
+            }
+        }
+        var adj = new ActionDescriptor();
+        adj.putEnumerated(sid("presetKind"), sid("presetKindType"), sid("presetKindCustom"));
+        adj.putBoolean(sid("colorize"), colorize);
+        adj.putList(sid("adjustment"), list);
+        var ref = new ActionReference();
+        ref.putEnumerated(sid("adjustmentLayer"), sid("ordinal"), sid("targetEnum"));
+        var desc = new ActionDescriptor();
+        desc.putReference(sid("null"), ref);
+        desc.putObject(sid("to"), sid("hueSaturation"), adj);
+        executeAction(sid("set"), desc, DialogModes.NO);
+    }
+
+    bpsdSelectLayer(layer);
+    set(false);
+    if (hs.colorize) set(true);
+}
+
+/*
+ * Set the curves of a curves layer. cv is psd_engine._curves_settings' format: master and channels as lists of
+ * [input, output] points in 0..255. The composite and all three colour channels are always set, so none keeps
+ * an older curve.
+ */
+function bpsdApplyCurves(layer, cv) {
+    var STRAIGHT = [[0, 0], [255, 255]];
+    function adjustment(channel, points) {
+        points = points || STRAIGHT;
+        var a = new ActionDescriptor();
+        var cref = new ActionReference();
+        cref.putEnumerated(sid("channel"), sid("channel"), sid(channel));
+        a.putReference(sid("channel"), cref);
+        var curve = new ActionList();
+        for (var i = 0; i < points.length; i++) {
+            var p = new ActionDescriptor();
+            p.putDouble(sid("horizontal"), Math.max(0, Math.min(255, Math.round(Number(points[i][0])))));
+            p.putDouble(sid("vertical"), Math.max(0, Math.min(255, Math.round(Number(points[i][1])))));
+            curve.putObject(sid("paint"), p);
+        }
+        a.putList(sid("curve"), curve);
+        return a;
+    }
+
+    bpsdSelectLayer(layer);
+    var channels = cv.channels || [];
+    var list = new ActionList();
+    list.putObject(sid("curvesAdjustment"), adjustment("composite", cv.master));
+    var names = ["red", "green", "blue"];
+    for (var i = 0; i < names.length; i++) {
+        list.putObject(sid("curvesAdjustment"), adjustment(names[i], channels[i]));
+    }
+    var curves = new ActionDescriptor();
+    curves.putEnumerated(sid("presetKind"), sid("presetKindType"), sid("presetKindCustom"));
+    curves.putList(sid("adjustment"), list);
+
+    var ref = new ActionReference();
+    ref.putEnumerated(sid("adjustmentLayer"), sid("ordinal"), sid("targetEnum"));
+    var desc = new ActionDescriptor();
+    desc.putReference(sid("null"), ref);
+    desc.putObject(sid("to"), sid("curves"), curves);
+    executeAction(sid("set"), desc, DialogModes.NO);
+}
+
+// ---------------------------------------------------------------- layer style
+
+// Effects Photoshop may keep both as a plain key and as the first of a list
+var BPSD_MULTI_EFFECTS = {
+    dropShadowMulti: "DrSh", innerShadowMulti: "IrSh", solidFillMulti: "SoFi",
+    gradientFillMulti: "GrFl", frameFXMulti: "FrFX"
+};
+
+/*
+ * The type id of a descriptor key or enum value as photoshopapi's JSON names it: 4 characters (padding may be
+ * left out) are a char id, longer ones a string id.
+ */
+function bpsdTypeID(s) {
+    s = String(s);
+    if (s.length > 4) return sid(s);
+    while (s.length < 4) s += " ";
+    return cTID(s);
+}
+
+/*
+ * Set existing values of descriptor d from values ({key: value}, as layer_effects.edit makes them), keeping
+ * each value's type, unit and enum type; objects patch a nested descriptor (a colour). Returns d.
+ */
+function bpsdPatchDescriptor(d, values) {
+    for (var k in values) {
+        if (!values.hasOwnProperty(k)) continue;
+        var id = bpsdTypeID(k), v = values[k];
+        if (!d.hasKey(id)) throw new Error("the effect has no value " + k);
+        var t = d.getType(id);
+        if (t === DescValueType.UNITDOUBLE) d.putUnitDouble(id, d.getUnitDoubleType(id), Number(v));
+        else if (t === DescValueType.DOUBLETYPE) d.putDouble(id, Number(v));
+        else if (t === DescValueType.INTEGERTYPE) d.putInteger(id, Math.round(Number(v)));
+        else if (t === DescValueType.BOOLEANTYPE) d.putBoolean(id, !!v);
+        else if (t === DescValueType.ENUMERATEDTYPE) d.putEnumerated(id, d.getEnumerationType(id), bpsdTypeID(v));
+        else if (t === DescValueType.OBJECTTYPE) d.putObject(id, d.getObjectType(id), bpsdPatchDescriptor(d.getObjectValue(id), v));
+        else throw new Error(k + " can't be set");
+    }
+    return d;
+}
+
+// Patch the effect at key and index of the layer effects descriptor fx; false if it has no such effect.
+function bpsdPatchEffect(fx, key, index, values) {
+    var id = bpsdTypeID(key);
+    if (!fx.hasKey(id)) return false;
+    var t = fx.getType(id);
+    if (t === DescValueType.OBJECTTYPE) {
+        if (index !== 0) return false;
+        fx.putObject(id, fx.getObjectType(id), bpsdPatchDescriptor(fx.getObjectValue(id), values));
+        return true;
+    }
+    if (t === DescValueType.LISTTYPE) {
+        var list = fx.getList(id);
+        if (index >= list.count) return false;
+        var out = new ActionList();
+        for (var i = 0; i < list.count; i++) {
+            var o = list.getObjectValue(i);
+            out.putObject(list.getObjectType(i), i === index ? bpsdPatchDescriptor(o, values) : o);
+        }
+        fx.putList(id, out);
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Change settings of the layer's effects. edits is { "<key>|<index>": {descriptor key: value} } (see
+ * psd_engine.write_effects): Photoshop's layer effects are read, patched and set back whole.
+ */
+function bpsdApplyEffects(layer, edits) {
+    function effectsRef() {
+        var r = new ActionReference();
+        r.putProperty(sid("property"), sid("layerEffects"));
+        r.putIdentifier(sid("layer"), layer.id);
+        return r;
+    }
+    var fx = executeActionGet(effectsRef()).getObjectValue(sid("layerEffects"));
+    for (var edit in edits) {
+        if (!edits.hasOwnProperty(edit)) continue;
+        var bar = edit.lastIndexOf("|");
+        var key = edit.substring(0, bar), index = Number(edit.substring(bar + 1));
+        var done = bpsdPatchEffect(fx, key, index, edits[edit]);
+        if (index === 0) {
+            var alias = BPSD_MULTI_EFFECTS[key];
+            if (!alias) {
+                for (var multi in BPSD_MULTI_EFFECTS) {
+                    if (BPSD_MULTI_EFFECTS.hasOwnProperty(multi) && BPSD_MULTI_EFFECTS[multi] === key) alias = multi;
+                }
+            }
+            if (alias && bpsdPatchEffect(fx, alias, 0, edits[edit])) done = true;
+        }
+        if (!done) throw new Error("no effect " + key + " #" + index);
+    }
+    var desc = new ActionDescriptor();
+    desc.putReference(sid("null"), effectsRef());
+    desc.putObject(sid("to"), sid("layerEffects"), fx);
+    executeAction(sid("set"), desc, DialogModes.NO);
+}
+
 function bpsdApplyGradient(layer, g) {
     bpsdSelectLayer(layer);
     var before = bpsdGradientMapInfo();
@@ -657,6 +851,9 @@ function bpsdPlanLayer(spec) {
     var gradient = false;
     var posterize = false;
     var levels = false;
+    var hueSat = false;
+    var curves = false;
+    var effects = false;
 
     if (spec.levels) {
         if (layer.kind !== LayerKind.LEVELS) {
@@ -670,6 +867,28 @@ function bpsdPlanLayer(spec) {
         }
         levels = true;
     }
+
+    if (spec.hue_saturation) {
+        if (layer.kind !== LayerKind.HUESATURATION) {
+            bpsdErrors.push(layer.name + ": not a hue/saturation layer");
+            return null;
+        }
+        hueSat = true;
+    }
+
+    if (spec.curves) {
+        if (layer.kind !== LayerKind.CURVES) {
+            bpsdErrors.push(layer.name + ": not a curves layer");
+            return null;
+        }
+        if (bpsdDoc.mode !== DocumentMode.RGB) {
+            bpsdErrors.push(layer.name + ": curves are only pushed for RGB documents");
+            return null;
+        }
+        curves = true;
+    }
+
+    if (spec.effects) effects = true;
 
     if (spec.posterize) {
         if (layer.kind !== LayerKind.POSTERIZE) {
@@ -713,12 +932,13 @@ function bpsdPlanLayer(spec) {
         }
     }
 
-    if (!fill && !clear && !gradient && !posterize && !levels && props.blend === null && props.opacity === null
-            && props.visible === null) return null;
+    if (!fill && !clear && !gradient && !posterize && !levels && !hueSat && !curves && !effects
+            && props.blend === null && props.opacity === null && props.visible === null) return null;
 
     return {
         spec: spec, layer: layer, how: resolved.how,
-        props: props, fill: fill, clear: clear, gradient: gradient, posterize: posterize, levels: levels
+        props: props, fill: fill, clear: clear, gradient: gradient, posterize: posterize, levels: levels,
+        hueSat: hueSat, curves: curves, effects: effects
     };
 }
 
@@ -745,6 +965,21 @@ function bpsdApplyOne(item) {
     if (item.levels) {
         bpsdApplyLevels(layer, spec.levels);
         t = bpsdMark("levels", t);
+    }
+
+    if (item.hueSat) {
+        bpsdApplyHueSaturation(layer, spec.hue_saturation);
+        t = bpsdMark("hue_saturation", t);
+    }
+
+    if (item.curves) {
+        bpsdApplyCurves(layer, spec.curves);
+        t = bpsdMark("curves", t);
+    }
+
+    if (item.effects) {
+        bpsdApplyEffects(layer, spec.effects);
+        t = bpsdMark("effects", t);
     }
 
     if (item.gradient) {
@@ -890,6 +1125,8 @@ function bpsdDeleteAllPatterns() {
 
 // ---------------------------------------------------------------- main
 
+var bpsdPrevFront = null;
+
 function bpsdMain() {
     if (!BPSD_JOB_DIR) return;
 
@@ -944,6 +1181,14 @@ function bpsdMain() {
 
         if (bpsdPlanned.length > 0) {
             var tApply = bpsdNow();
+            // suspendHistory and most actions only work on the frontmost document; the user's own front
+            // document comes back afterwards
+            try {
+                if (app.activeDocument !== bpsdDoc) {
+                    bpsdPrevFront = app.activeDocument;
+                    app.activeDocument = bpsdDoc;
+                }
+            } catch (e) {}
             var startState = bpsdDoc.activeHistoryState;
             try {
                 bpsdDoc.suspendHistory("BlenderPSD Sync", "bpsdApplyAll()");
@@ -969,6 +1214,9 @@ function bpsdMain() {
 
     app.displayDialogs = prevDialogs;
     app.preferences.rulerUnits = prevRuler;
+    if (bpsdPrevFront) {
+        try { app.activeDocument = bpsdPrevFront; } catch (e) {}
+    }
 
     bpsdWriteResult(bpsdErrors.length === 0, bpsdErrors.length ? "error" : null);
 }

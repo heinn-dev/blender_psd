@@ -441,8 +441,10 @@ class BPSD_MT_add_layer(bpy.types.Menu):
         layout.operator("bpsd.add_layer", text="Group", icon='FILE_FOLDER').kind = 'GROUP'
         layout.separator()
         from .panels import ADJUSTMENT_ICONS
-        layout.operator("bpsd.add_gradient_map", text="Gradient Map", icon=ADJUSTMENT_ICONS['gradient_map'])
         layout.operator("bpsd.add_levels", text="Levels", icon=ADJUSTMENT_ICONS['levels'])
+        layout.operator("bpsd.add_curves", text="Curves", icon=ADJUSTMENT_ICONS['curves'])
+        layout.operator("bpsd.add_hue_saturation", text="Hue/Saturation", icon=ADJUSTMENT_ICONS['hue_saturation'])
+        layout.operator("bpsd.add_gradient_map", text="Gradient Map", icon=ADJUSTMENT_ICONS['gradient_map'])
         layout.operator("bpsd.add_posterize", text="Posterize", icon=ADJUSTMENT_ICONS['posterize'])
 
 
@@ -706,7 +708,7 @@ class BPSD_MT_layer_style(bpy.types.Menu):
     bl_label = "Layer Style"
 
     def draw(self, context):
-        self.layout.label(text="Adding and editing effects: not yet", icon='INFO')
+        self.layout.label(text="Adding effects: not yet (edit them under Layer Style)", icon='INFO')
 
 
 # --- New PSD ----------------------------------------------------------------------------------------------------------
