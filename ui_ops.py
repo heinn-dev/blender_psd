@@ -157,17 +157,38 @@ def _set_material_paint_slot(context, obj, mat, image):
 
     Setting a node active from Python does not do this - only clicking it in the
     node editor does - so selecting a layer used to leave painting on whatever
-    slot was active before. Blender also only rebuilds its slot list on a
-    depsgraph update, so an image loaded a moment ago may not be in it yet
-    (probably why toggling Single Image / Closest by hand used to help).
-    """
-    slot = _find_paint_slot(mat, image)
-    if slot < 0 and obj.mode == 'TEXTURE_PAINT':
-        context.view_layer.update()
-        slot = _find_paint_slot(mat, image)
+    slot was active before.
 
+    The slot list is a cache Blender renews only on a depsgraph update in
+    Texture Paint mode: an image loaded a moment ago isn't in it yet, and one
+    freed since (a deleted layer's) still is, and reading that crashed
+    (deleting a layer in Object mode, 1 run in 9 of bg_ops). Outside that mode
+    nothing renews it and nothing paints from it: on_mode_change sets the slot
+    on entering the mode.
+    """
+    if obj is None or obj.mode != 'TEXTURE_PAINT':
+        return
+    context.view_layer.update()
+    slot = _find_paint_slot(mat, image)
     if slot >= 0 and mat.paint_active_slot != slot:
         mat.paint_active_slot = slot
+
+def paint_target_image(props):
+    """The image painting should go to for the sidebar's selection: the stencil, a channel view, the layer or its
+    mask. None if there is none."""
+    index = props.active_layer_index
+    image = None
+    if props.stencil_is_target:
+        from . import paint_mask_ops
+        image = paint_mask_ops.stencil_image()
+    elif 0 <= index < len(props.layer_list):
+        item = props.layer_list[index]
+        if item.temp_channel_active and not props.active_is_mask:
+            image = bpy.data.images.get(f"Temp_LayerID_{item.layer_id}")
+        if image is None:
+            image = find_loaded_image(props.active_psd_path, index, props.active_is_mask, item.layer_id)
+    return image
+
 
 def keep_paint_target(context, props):
     """Point Material-mode painting back at the selected layer after the PSD node tree was rebuilt.
@@ -177,19 +198,7 @@ def keep_paint_target(context, props):
     layer's node the group's active node keeps it for the next slot refresh (entering paint mode); in paint mode
     the slot is set now.
     """
-    index = props.active_layer_index
-    image = None
-    if props.stencil_is_target:
-        from . import paint_mask_ops
-        image = paint_mask_ops.stencil_image()
-    elif not (0 <= index < len(props.layer_list)):
-        return
-    else:
-        item = props.layer_list[index]
-        if item.temp_channel_active and not props.active_is_mask:
-            image = bpy.data.images.get(f"Temp_LayerID_{item.layer_id}")
-        if image is None:
-            image = find_loaded_image(props.active_psd_path, index, props.active_is_mask, item.layer_id)
+    image = paint_target_image(props)
     if image is None:
         return
 
@@ -206,8 +215,6 @@ def keep_paint_target(context, props):
     mat = obj.active_material
     if mat is None or not mat.use_nodes:
         return
-    # The slot list still holds the old, freed nodes until the depsgraph runs
-    context.view_layer.update()
     _set_material_paint_slot(context, obj, mat, image)
 
 
@@ -282,6 +289,8 @@ def commit_external_pixels(context, images):
     images = [img for img in images if img]
     if not images:
         return
+    from . import gpu_comp
+    gpu_comp.request_images(images)
 
     wm = bpy.context.window_manager
     window = context.window or (wm.windows[0] if wm and wm.windows else None)
@@ -356,7 +365,59 @@ def _set_image_keep_view(context, area, image):
     except Exception as e:
         print(f"BPSD: could not keep the image view: {e}")
 
+def _set_canvas(context, ts, image):
+    """ts.canvas = image, in Texture Paint mode; outside it the canvas is set on entering it (on_mode_change).
+
+    Setting it makes Blender check the active mesh's material paint slots, which keep the images and nodes a
+    rebuild or a deleted layer freed. Texture Paint mode renews them with the depsgraph; outside it nothing does,
+    and Blender read freed memory and crashed (deleting the selected layer in Object mode)."""
+    obj = getattr(context, "active_object", None)
+    if obj is not None and obj.type == 'MESH' and obj.mode != 'TEXTURE_PAINT':
+        return
+    try:
+        context.view_layer.update()
+    except Exception as e:
+        print(f"BPSD: could not update the view layer: {e}")
+    ts.canvas = image
+
+
+def on_mode_change(*args):
+    """Point the canvas and the material's paint slot at the selected layer on entering Texture Paint mode (see
+    _set_canvas and _set_material_paint_slot)."""
+    try:
+        context = bpy.context
+        obj = getattr(context, "active_object", None)
+        if obj is None or obj.mode != 'TEXTURE_PAINT' or context.scene is None:
+            return
+        image = paint_target_image(context.scene.bpsd_props)
+        ts = context.scene.tool_settings.image_paint
+        if image is not None and ts.canvas != image:
+            _set_canvas(context, ts, image)
+        mat = obj.active_material
+        if image is not None and ts.mode == 'MATERIAL' and mat is not None and mat.use_nodes:
+            _set_material_paint_slot(context, obj, mat, image)
+    except Exception as e:
+        print(f"BPSD: could not point the canvas at the selected layer: {e}")
+
+
+_MODE_OWNER = object()
+
+
+def subscribe_mode_change():
+    """Watch for Texture Paint mode; again after loading a file, which drops subscriptions."""
+    bpy.msgbus.clear_by_owner(_MODE_OWNER)
+    bpy.msgbus.subscribe_rna(key=(bpy.types.Object, "mode"), owner=_MODE_OWNER, args=(), notify=on_mode_change,
+                             options={'PERSISTENT'})
+
+
+def unsubscribe_mode_change():
+    bpy.msgbus.clear_by_owner(_MODE_OWNER)
+
+
 def focus_image_editor(context, image):
+    if context.scene is not None and image is not None:
+        from . import gpu_comp
+        gpu_comp.set_paint_target(context.scene.bpsd_props, image)
     if context.screen:
         for area in context.screen.areas:
             if area.type == 'IMAGE_EDITOR':
@@ -375,7 +436,7 @@ def focus_image_editor(context, image):
     # Set the canvas in Material mode too, so switching to Single Image mode
     # later already points at the layer the user picked.
     if ts.canvas != image:
-        ts.canvas = image
+        _set_canvas(context, ts, image)
 
     if ts.mode == "MATERIAL":
         obj = context.active_object
@@ -423,7 +484,7 @@ def focus_paint_image(context, image):
                 break
     ts = bpy.context.tool_settings.image_paint
     if ts.canvas != image:
-        ts.canvas = image
+        _set_canvas(context, ts, image)
     obj = context.active_object
     if ts.mode == "MATERIAL" and obj and obj.active_material and obj.active_material.use_nodes:
         props = context.scene.bpsd_props
@@ -609,6 +670,13 @@ class BPSD_OT_select_layer(bpy.types.Operator):
         props.active_layer_index = self.index
         props.active_layer_path = self.path
         props.active_is_mask = self.is_mask
+
+        # A layer sampled from an atlas (past the GPU's texture limit) gets its own texture back to be painted
+        from . import node_ops
+        try:
+            node_ops.ensure_selection_direct(props)
+        except Exception as e:
+            print(f"BPSD: Could not take the layer out of the atlas: {e}")
 
         item = props.layer_list[self.index] if self.index < len(props.layer_list) else None
         if item and item.layer_type == 'SMART' and not self.is_mask:
@@ -796,6 +864,9 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
         # old digest, and a reload would wrongly keep this copy.
         if SRC_DIGEST in img:
             del img[SRC_DIGEST]
+        # And whether they're all opaque is to be found again (node_ops.image_opaque)
+        if "bpsd_all_opaque" in img:
+            del img["bpsd_all_opaque"]
 
         l_id = img.get("psd_layer_id", 0)
         if l_id > 0:
@@ -1519,6 +1590,9 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
     bl_description = "Load the images of all layers"
     bl_options = {'REGISTER'}
 
+    # Only layers with no image yet: after a layer stack edit, which moved layers but changed no pixels
+    only_missing: bpy.props.BoolProperty(default=False, options={'SKIP_SAVE', 'HIDDEN'}) # type: ignore
+
     def execute(self, context):
         props = context.scene.bpsd_props
         active_psd = props.active_psd_path
@@ -1532,7 +1606,7 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
             img = find_loaded_image(active_psd, i, is_mask, item.layer_id)
             # This runs on Make Nodes and UV Override changes, not just syncs:
             # never replace unsaved paint, bakes or channel edits with the PSD.
-            if img and (img.is_dirty or item.is_bpsd_dirty):
+            if img and (img.is_dirty or item.is_bpsd_dirty or self.only_missing):
                 tag_image(img, active_psd, item.path, i, is_mask, item.layer_id)
                 return
             requests.append({
@@ -1544,6 +1618,8 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
                 'layer_id': item.layer_id,
                 'image_name': img.name if img else None,
                 'known_digest': _source_digest_for(img, item) if img else None,
+                # A new image packs a PNG encoded on several threads instead of having Blender encode it
+                'png': img is None,
             })
 
         for i, item in enumerate(props.layer_list):
@@ -1580,6 +1656,21 @@ class BPSD_OT_load_all_layers(bpy.types.Operator):
                 if img:
                     tag_image(img, active_psd, item.path, idx, is_mask, item.layer_id)
                     unchanged_count += 1
+                continue
+
+            if isinstance(pixels, psd_engine.PNG):
+                # A new image: the PNG is packed as it is, and Blender decodes it when it is first drawn. This is
+                # what pack() leaves too: a file image with packed data and no path.
+                display_name = item.name
+                layer_name = f"{psd_name}/{idx:03d}_{display_name}"
+                img_name = f"{layer_name}_MASK" if is_mask else layer_name
+                img = bpy.data.images.new(img_name, width=props.psd_width, height=props.psd_height, alpha=True)
+                img.pack(data=pixels.data, data_len=len(pixels.data))
+                img.source = 'FILE'
+                tag_image(img, active_psd, item.path, idx, is_mask, item.layer_id)
+                img[SRC_DIGEST] = digest
+                _set_colorspace(img, 'Non-Color' if is_mask else 'sRGB')
+                count += 1
                 continue
 
             existed = img is not None
@@ -1656,7 +1747,7 @@ class BPSD_OT_debug_rw_test(bpy.types.Operator):
 class BPSD_OT_set_clipping_mask(bpy.types.Operator):
     bl_idname = "bpsd.set_clipping_mask"
     bl_label = "Clipping Mask"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def description(cls, context, properties):

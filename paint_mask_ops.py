@@ -7,8 +7,10 @@ faces, and it can be painted itself: clicking its name in the sidebar makes it t
 to the PSD; the image is packed so it doesn't count as unsaved.
 
 Painting the stencil while it is the stencil masks every stroke with itself (Blender samples the stencil when a
-stroke starts), so while it is the paint target the stencil is switched off and the PSD material shows it instead:
-the unselected parts tinted red, as Photoshop's Quick Mask does (node_ops.build_psd_tree's "Stencil" nodes).
+stroke starts), so while it is the paint target the stencil is switched off, painted in Single Image mode, and the
+PSD material shows it instead: the unselected parts tinted red, as Photoshop's Quick Mask does
+(node_ops.build_psd_tree's "Stencil" nodes). Its image node only holds the image while it is shown, and only if the
+material has a texture slot left (sync_nodes).
 
 Painting a mask or the stencil switches the brush to white / black; the colours from before come back when a
 colour layer is the paint target again (update_brush_colors).
@@ -56,16 +58,27 @@ def _psd_group(props):
 
 
 def sync_nodes(props):
-    """Point the PSD node group's stencil nodes at the stencil and switch its red tint on while it is painted."""
+    """Show the stencil in the PSD node group, tinted red, while it is painted - and only then: its image takes one of
+    the material's texture slots, and a material past the GPU's limit draws pink. With no slot left there is no
+    tint; the Image Editor still shows the stencil."""
     ng = _psd_group(props)
     if ng is None:
         return
     img = stencil_image()
+    show = bool(props.stencil_is_target and img is not None)
+    if show:
+        from . import node_ops
+        limit = node_ops.texture_limit()
+        if limit is not None and node_ops.texture_use(ng, exclude={img.name}) + 1 > limit:
+            print("BPSD: the material has no texture slot left for the stencil preview")
+            show = False
     for node in ng.nodes:
-        if node.get(NODE_KEY) and node.image != img:
-            node.image = img
+        if node.get(NODE_KEY):
+            want = img if show else None
+            if node.image != want:
+                node.image = want
         elif node.get(VIEW_KEY):
-            value = 1.0 if (props.stencil_is_target and img is not None) else 0.0
+            value = 1.0 if show else 0.0
             if node.outputs[0].default_value != value:
                 node.outputs[0].default_value = value
 
@@ -200,6 +213,10 @@ def make_target(context):
     props.stencil_is_target = True
     ip = context.scene.tool_settings.image_paint
     ip.use_stencil_layer = False         # else it masks its own strokes
+    if ip.mode != 'IMAGE':
+        # Painted as a single image, so it needn't be in the material (where it would take a texture slot)
+        props.stencil_paint_mode = ip.mode
+        ip.mode = 'IMAGE'
     sync_nodes(props)
     ui_ops.focus_paint_image(context, img)
     update_brush_colors(context)
@@ -213,12 +230,22 @@ def leave_target(context):
         return
     props.stencil_is_target = False
     ip = context.scene.tool_settings.image_paint
+    if props.stencil_paint_mode:
+        ip.mode = props.stencil_paint_mode
+        props.stencil_paint_mode = ""
     img = stencil_image()
     if img is not None:
         ip.stencil_image = img
         ip.use_stencil_layer = True
         ip.invert_stencil = True
     sync_nodes(props)
+
+
+def paint_through(context):
+    """A new stencil from faces or a layer is there to paint the layer through: stop painting the stencil itself."""
+    if context.scene.bpsd_props.stencil_is_target:
+        leave_target(context)
+        _back_to_layer(context)
 
 
 def _back_to_layer(context):
@@ -429,6 +456,7 @@ class BPSD_OT_new_stencil(bpy.types.Operator):
                 self.report({'ERROR'}, "No faces are selected on the selected meshes.")
                 return {'CANCELLED'}
             set_stencil(context, selection, "Selected Faces")
+            paint_through(context)
             return {'FINISHED'}
         return bpy.ops.bpsd.stencil_from_layer('EXEC_DEFAULT', op='REPLACE')
 
@@ -480,6 +508,8 @@ class BPSD_OT_stencil_from_layer(bpy.types.Operator):
             self.report({'ERROR'}, "The layer could not be loaded.")
             return {'CANCELLED'}
         set_stencil(context, selection, f"{item.name} (mask)" if use_mask else item.name, self.op)
+        if self.op == 'REPLACE':
+            paint_through(context)
         return {'FINISHED'}
 
 
@@ -555,6 +585,7 @@ def draw_stencil_bar(layout, context, props):
     if img is None:
         return
     row = layout.row(align=True)
+    row.alert = props.stencil_is_target         # red while painting it, like a selected mask
     label = f"Stencil: {img.get(SOURCE_KEY, '')}" if img.get(SOURCE_KEY) not in (None, "", "Stencil") else "Stencil"
     row.operator("bpsd.stencil_target", text=label, icon='SELECT_SET', depress=props.stencil_is_target)
     row.operator("bpsd.invert_paint_mask", text="", icon='ARROW_LEFTRIGHT')

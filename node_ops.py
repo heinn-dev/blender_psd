@@ -2,7 +2,8 @@ import bisect
 import json
 import math
 import bpy
-from . import fx_preview, ui_ops
+import numpy as np
+from . import atlas, fx_preview, ui_ops
 
 # How the PSD node graph reproduces Photoshop's composite.
 #
@@ -70,13 +71,43 @@ from . import fx_preview, ui_ops
 #
 # Each blend mode is a shared node group (".BPSD Blend <Mode>"), so changing a
 # layer's mode only swaps the node_tree of one group node.
+#
+# Rebuilds happen in place (build_psd_tree): Blender runs an update of the whole
+# tree for every node, link or value it is given from Python, so each costs time
+# in proportion to the tree's size (detail_wood, 238 nodes: a link ~0.6 ms, a
+# value ~0.25 ms; labels, parents and ID properties nothing), and building a few
+# hundred nodes from scratch grows with the square of the stack (~240 ms). The
+# builder takes back the previous build's nodes by role - layer, label and node
+# group, in order - writes only values that differ (_set), sets every position in
+# one call and changes only the links that differ. A layer's nodes carry two keys,
+# each with a count for the nodes of the same role: its ID ("bpsd_key") and its
+# place in the stack ("bpsd_place"). Where a group
+# (or the root) holds the same layers as at the last build, only reordered, nodes
+# are taken back by place: moving a layer past one made of the same nodes then
+# changes values (images, opacities) and no link. Elsewhere - layers moved in or
+# out, added, deleted - by ID, which keeps the most nodes where they were. EEVEE
+# compiles only when the generated shader code changes, which values don't (~1 s
+# for detail_wood with OpenGL when it does).
+
+# Cycles before 5.1 needs the "Sequence" gates (see sequenced_uv); later Blenders build without them: fewer nodes
+# and links, and EEVEE compiles a little faster.
+SEQUENCE_GATES = bpy.app.version < (5, 1, 0)
 
 # Bump when the generated graph changes shape: trees built by an older version
-# are rebuilt instead of patched by the update operator.
-GRAPH_VERSION = 10
+# are rebuilt instead of patched by the update operator. A tree built with the
+# gates and one without count as different versions.
+GRAPH_VERSION = 14 + (0 if SEQUENCE_GATES else 1000)
+
+# EEVEE compiles a material that can be see-through several times over (its depth and shadow passes evaluate the
+# whole tree for the alpha), an opaque one once: on colors28, ~2 s of frozen viewport against ~0.5 s for each new
+# stack. Out Shader leaves out its Transparent mix when nothing in the stack can be see-through (composite_opaque),
+# which makes a material wired to it opaque.
+OPAQUE_KEY = "bpsd_opaque"
+# On an image: {"source": what its pixels came from, "opaque": all opaque} (see image_opaque)
+IMAGE_OPAQUE_KEY = "bpsd_all_opaque"
 
 # Bump when a shared group's contents change; stale groups are rebuilt in place.
-SHARED_GROUP_VERSION = 1
+SHARED_GROUP_VERSION = 2
 
 EPS = 1e-6
 
@@ -143,6 +174,51 @@ def effective_opacity(item):
 def fill_opacity(item):
     """Photoshop's Fill: fades a layer's own pixels (a group's content) but not its effects."""
     return item.fill_opacity
+
+
+def image_opaque(img):
+    """Whether every pixel of img is fully opaque. Kept on the image for what its pixels came from (the source
+    digest, or Blender's own pixels): reading them costs ~40 ms at 2048 px. Paint on it keeps the verdict until it's
+    saved or reloaded, so erasing on what was opaque shows once it's saved."""
+    if img is None:
+        return False
+    source = img.get(ui_ops.SRC_DIGEST, "")
+    cached = img.get(IMAGE_OPAQUE_KEY)
+    if cached is not None and "opaque" in cached and (img.is_dirty or cached.get("source") == source):
+        return bool(cached["opaque"])
+    try:
+        w, h = img.size
+        if w * h == 0:
+            return False
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        opaque = bool(px[3::4].min() >= 1.0 - 1.0 / 512)
+    except Exception:
+        return False
+    img[IMAGE_OPAQUE_KEY] = {"source": source, "opaque": opaque}
+    return opaque
+
+
+def composite_opaque(props, parent_index=-1):
+    """Whether the composite of parent_index's children (the whole stack at -1) is opaque everywhere: its lowest
+    shown unit is an opaque, full-canvas layer (or a group like that) at full opacity and fill with no mask in the
+    graph. Every layer above can only add coverage. (Knockout could take it away; it isn't drawn.)"""
+    layers = props.layer_list
+    for index, item in reversed(get_immediate_children(layers, parent_index)):
+        if item.is_clipping_mask or not get_effective_visibility(item) or is_live_adjustment(item):
+            continue
+        if item.opacity < 1.0 or fill_opacity(item) < 1.0:
+            return False
+        if item.has_mask and item.mask_enabled:
+            mask = ui_ops.find_loaded_image(props.active_psd_path, index, True, item.layer_id)
+            if mask is not None and not (item.mask_blank and not mask.is_dirty and not is_selected_mask(props, index)):
+                return False
+        if item.layer_type == 'GROUP':
+            return composite_opaque(props, index)
+        if item.layer_type != 'LAYER':
+            return False
+        return image_opaque(ui_ops.find_loaded_image(props.active_psd_path, index, False, item.layer_id))
+    return False
 
 
 def get_immediate_children(layer_list, parent_index):
@@ -357,17 +433,22 @@ def _shared_group(name, inputs, outputs, body):
 
 # --- colour space ----------------------------------------------------------
 
+# The exact piecewise sRGB curves, as one expression each: the two pieces meet at the knee k (within 1e-5), so
+#   f(c) = curve(max(c, k)) + slope * (min(c, k) - k)
+# is the curve above k and the line below it, with no per-channel select. One node fewer per layer than step +
+# select; every layer has an encode, and EEVEE's compile time grows with the node count (see GRAPH_VERSION).
+
 def _encode_body(g, c):
-    # scene linear -> sRGB, the exact piecewise curve
-    lo = g.vec('SCALE', c, scale=12.92)
-    hi = g.vec('MULTIPLY_ADD', g.gamma(c, 1.0 / 2.4), 1.055, -0.055)
-    return (g.select(g.step(c, 0.0031308), lo, hi),)
+    # scene linear -> sRGB
+    k = 0.0031308
+    hi = g.vec('MULTIPLY_ADD', g.gamma(g.vec('MAXIMUM', c, k), 1.0 / 2.4), 1.055, -0.055 - 12.92 * k)
+    return (g.vec('MULTIPLY_ADD', g.vec('MINIMUM', c, k), 12.92, hi),)
 
 
 def _decode_body(g, c):
-    lo = g.vec('SCALE', c, scale=1.0 / 12.92)
-    hi = g.gamma(g.vec('MULTIPLY_ADD', c, 1.0 / 1.055, 0.055 / 1.055), 2.4)
-    return (g.select(g.step(c, 0.04045), lo, hi),)
+    k = 0.04045
+    hi = g.gamma(g.vec('MULTIPLY_ADD', g.vec('MAXIMUM', c, k), 1.0 / 1.055, 0.055 / 1.055), 2.4)
+    return (g.vec('MULTIPLY_ADD', g.vec('MINIMUM', c, k), 1.0 / 12.92, g.vec('SUBTRACT', hi, k / 12.92)),)
 
 
 def encode_group():
@@ -504,6 +585,23 @@ def _composite_body(g, cb, ab, cs, a_s, blended):
     ao = g.math('ADD', a_s, wb)
     num = g.vec('ADD', g.vec('SCALE', cs, scale=a_s), g.vec('SCALE', cb, scale=wb))
     return g.vec('SCALE', num, scale=g.math('DIVIDE', 1.0, ao)), ao
+
+
+def _composite_normal_body(g, cb, ab, cs, a_s):
+    # Normal mode: B(Cb, Cs) = Cs, and the general formula comes down to Co = lerp(Cb, Cs, as / ao).
+    # 5 nodes instead of 9 plus a blend group, for what most layers are.
+    ao = g.math('ADD', a_s, g.math('MULTIPLY', ab, g.math('SUBTRACT', 1.0, a_s)))
+    return g.mix(g.math('DIVIDE', a_s, ao), cb, cs, 'RGBA'), ao
+
+
+def composite_normal_group():
+    return _shared_group(
+        ".BPSD Composite Normal",
+        [("Backdrop", 'NodeSocketColor'), ("Backdrop Alpha", 'NodeSocketFloat'),
+         ("Layer", 'NodeSocketColor'), ("Layer Alpha", 'NodeSocketFloat')],
+        [("Color", 'NodeSocketColor'), ("Alpha", 'NodeSocketFloat')],
+        _composite_normal_body,
+    )
 
 
 def composite_group():
@@ -863,15 +961,8 @@ def ps_levels(record):
     against Photoshop 2023 for gammas 0.1 to 9.99, within 1/255 but for single steps of 2 or 3 at the steep start
     (Photoshop rounds the input mapping to 8 bits there).
     """
-    i0, i1, o0, o1, gamma = record
-    lo, span = i0 / 255.0, max(i1 - i0, 1) / 255.0
-    out0, out_span = o0 / 255.0, (o1 - o0) / 255.0
-    e = 1.0 / max(gamma, 0.01)
-    x1 = y1 = s0 = s1 = 0.0
-    if gamma > 1.0:
-        s0 = 2.0 ** gamma
-        x1 = 2.0 * s0 ** (1.0 / (e - 1.0))
-        y1, s1 = x1 ** e, e * x1 ** (e - 1.0)
+    lo, span, out0, out_span, e, x1, s0, s1 = levels_constants(record)
+    y1 = x1 ** e
 
     def f(x):
         t = min(max((x - lo) / span, 0.0), 1.0)
@@ -882,6 +973,19 @@ def ps_levels(record):
             v = t ** e
         return out0 + out_span * v
     return f
+
+
+def levels_constants(record):
+    """ps_levels' constants for a record: input black and span, output black and span, exponent, and the black
+    segment's end x1 with its slopes at 0 and x1 (all 0 for gammas up to 1). The GPU compositor evaluates the same."""
+    i0, i1, o0, o1, gamma = record
+    e = 1.0 / max(gamma, 0.01)
+    x1 = s0 = s1 = 0.0
+    if gamma > 1.0:
+        s0 = 2.0 ** gamma
+        x1 = 2.0 * s0 ** (1.0 / (e - 1.0))
+        s1 = e * x1 ** (e - 1.0)
+    return i0 / 255.0, max(i1 - i0, 1) / 255.0, o0 / 255.0, (o1 - o0) / 255.0, e, x1, s0, s1
 
 
 def levels_tables(settings, budget=64):
@@ -898,8 +1002,21 @@ def levels_tables(settings, budget=64):
     return tables
 
 
+def _curves_hold(node, tables):
+    for curve, table in zip(node.mapping.curves[:3], tables):
+        points = curve.points
+        if len(points) != len(table):
+            return False
+        for p, (x, v) in zip(points, sorted(table)):
+            if abs(p.location[0] - x) > 1e-6 or abs(p.location[1] - v) > 1e-6 or p.handle_type != 'VECTOR':
+                return False
+    return True
+
+
 def fill_rgb_curves(node, tables):
     """Set an RGB Curves node's R, G and B curves to straight lines through the table points; C stays straight."""
+    if _curves_hold(node, tables):
+        return
     for curve, table in zip(node.mapping.curves[:3], tables):
         points = curve.points
         while len(points) > 2:
@@ -1016,9 +1133,14 @@ def gradient_samples(settings, budget=32):
 
 def fill_gradient_ramp(ramp, settings):
     """Set a Color Ramp to a gradient map's colours (linear, so it displays right in the editor)."""
+    samples = gradient_samples(settings)
+    elements = ramp.elements
+    if (ramp.color_mode == 'RGB' and ramp.interpolation == 'LINEAR' and len(elements) == len(samples)
+            and all(abs(e.position - pos) <= 1e-6 and _same(e.color, (*rgb, 1.0))
+                    for e, (pos, rgb) in zip(elements, samples))):
+        return
     ramp.color_mode = 'RGB'
     ramp.interpolation = 'LINEAR'
-    samples = gradient_samples(settings)
     while len(ramp.elements) > 1:
         ramp.elements.remove(ramp.elements[-1])
     ramp.elements[0].position = samples[0][0]
@@ -1034,6 +1156,9 @@ def update_gradient_map_preview(props, layer_id, settings):
     """
     if not settings or not settings.get("stops"):
         return False
+    from . import gpu_comp
+    if gpu_comp.preview_adjustment(props, layer_id, settings):
+        return True
     ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
     if ng is None:
         return False
@@ -1051,6 +1176,9 @@ def update_levels_preview(props, layer_id, settings):
     ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
     if ng is None or not settings:
         return False
+    from . import gpu_comp
+    if gpu_comp.preview_adjustment(props, layer_id, settings):
+        return True
     found = False
     tables = None
     for node in ng.nodes:
@@ -1064,6 +1192,9 @@ def update_levels_preview(props, layer_id, settings):
 def update_posterize_preview(props, layer_id, levels):
     """Set a posterize layer's levels in the preview in place, without rebuilding the tree.
     Returns whether the layer had a posterize node."""
+    from . import gpu_comp
+    if gpu_comp.preview_adjustment(props, layer_id, {"levels": float(levels)}):
+        return True
     ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
     if ng is None:
         return False
@@ -1109,18 +1240,61 @@ def update_interpolation_callback(self, context):
     bpy.ops.bpsd.update_psd_nodes('EXEC_DEFAULT')
 
 
+def _same(current, value):
+    """Whether a property already holds value (floats to float32 precision, sequences item by item)."""
+    if value is None or current is None:
+        return value is None and current is None
+    if isinstance(value, (bool, str)):
+        return current == value
+    if isinstance(value, (int, float)):
+        try:
+            return abs(float(current) - value) <= 1e-6 * max(1.0, abs(value))
+        except (TypeError, ValueError):
+            return False
+    if isinstance(value, (tuple, list)):
+        try:
+            return len(current) == len(value) and all(_same(c, v) for c, v in zip(current, value))
+        except TypeError:
+            return False
+    return current == value         # datablocks: the same one
+
+
+def _set(owner, attr, value):
+    """setattr, skipped when the value is already there: each write runs an update of the whole node tree."""
+    try:
+        if _same(getattr(owner, attr), value):
+            return
+    except Exception:
+        pass
+    setattr(owner, attr, value)
+
+
+class _LinkPlan:
+    """The links a build asks for; _PSDBuilder.finish makes the tree's match."""
+
+    def __init__(self):
+        self.pairs = []
+
+    def new(self, from_socket, to_socket):
+        self.pairs.append((from_socket, to_socket))
+
+
 class _PSDBuilder:
-    """Builds the layer stack into a node tree.
+    """Builds the layer stack into a node tree, taking back the previous build's nodes (see the top of the file).
 
     A layer result is a (color, alpha) pair of sockets with sRGB-encoded,
     straight colour; None stands for a fully transparent backdrop.
     """
 
     COLUMN = 220
+    KEY = "bpsd_key"
+    PLACE = "bpsd_place"
+    CHAINS = "bpsd_chains"
 
     def __init__(self, tree, props):
+        self.tree = tree
         self.nodes = tree.nodes
-        self.links = tree.links
+        self.links = _LinkPlan()
         self.props = props
         self.x = 0
         # Alpha of the last finished layer, see sequenced_uv()
@@ -1128,17 +1302,120 @@ class _PSDBuilder:
         self._sequenced = {}
         # fx_preview.prepare()'s Layout: where each layer's effect maps are
         self.fx = fx_preview.Layout()
+        # The previous build's nodes by (type, key) and by (type, place key), in the order they were made; what
+        # neither hands out goes in finish()
+        self.pool, self.pool_place, self.taken = {}, {}, set()
+        # key -> how many nodes this build made under it: the "#n" of the next
+        self.counts = {}
+        for node in tree.nodes:
+            key = node.get(self.KEY)
+            self.pool.setdefault((node.bl_idname, key) if key else None, []).append(node)
+            place = node.get(self.PLACE)
+            if place:
+                self.pool_place.setdefault((node.bl_idname, place), []).append(node)
+        # pointer -> (node, x, y): where each node goes, set at once in finish()
+        self.place = {}
+        # layer_list item pointer -> its place in the stack ("/2/0", "/2/0c1" for a layer clipped onto it) and
+        # whether its nodes are taken back by place first (see the top of the file); set by stack()
+        self.slots, self.by_place = {}, {}
+        # image name -> (atlas image, tile number) for the images sampled from an atlas (see ATLAS_KEY)
+        self.atlas = {}
+        # The layer IDs in each group, bottom up, by group ({group: [[unit ID, clipped IDs...], ...]}): this
+        # build's, and the previous build's from the tree
+        self.chains = {}
+        try:
+            self.previous_chains = json.loads(tree.get(self.CHAINS, "{}"))
+        except (TypeError, ValueError):
+            self.previous_chains = {}
 
-    def new(self, node_type, x, y, frame=None, item=None, label=None):
-        node = self.nodes.new(node_type)
-        node.location = (x, y)
-        if label:
-            node.label = label
-        if frame:
+    def new(self, node_type, x, y, frame=None, item=None, label=None, tree=None, role=None):
+        """A node at (x, y) in the editor: the previous build's node in this role, or a new one.
+
+        role names a node that has no label; tree is a group node's node_tree. A layer's nodes are taken back by
+        its ID or by its place in the stack (see the top of the file)."""
+        layer_id = item.layer_id if item is not None and item.layer_id > 0 else 0
+        pointer = item.as_pointer() if item is not None else None
+        place = self.slots.get(pointer)
+        what = f"|{role or label or ''}|{tree.name if tree is not None else ''}"
+        key = self._counted(f"{layer_id}{what}")
+        place_key = self._counted(f"{place}{what}") if place is not None else None
+        tries = [(self.pool, key), (self.pool_place, place_key)]
+        if place_key is not None and self.by_place.get(pointer):
+            tries.reverse()
+        node = None
+        for pool, k in tries:
+            candidates = pool.get((node_type, k)) if k is not None else None
+            while candidates and node is None:
+                found = candidates.pop(0)
+                if found.as_pointer() not in self.taken:
+                    node = found
+            if node is not None:
+                break
+        if node is not None:
+            self.taken.add(node.as_pointer())
+            for name in list(node.keys()):
+                del node[name]
+        else:
+            node = self.nodes.new(node_type)
+            self.taken.add(node.as_pointer())
+            if label:
+                node.label = label
+        if tree is not None:
+            _set(node, "node_tree", tree)
+        node[self.KEY] = key
+        if place_key is not None:
+            node[self.PLACE] = place_key
+        if node.parent != frame:
             node.parent = frame
-        if item is not None and item.layer_id > 0:
-            node["bpsd_layer_id"] = item.layer_id
+        if layer_id:
+            node["bpsd_layer_id"] = layer_id
+        self.place[node.as_pointer()] = (node, x, y)
         return node
+
+    def _counted(self, key):
+        n = self.counts.get(key, 0)
+        self.counts[key] = n + 1
+        return f"{key}#{n}"
+
+    def finish(self):
+        """Remove the nodes this build didn't take back, place every node and make the tree's links the planned ones."""
+        nodes, links = self.nodes, self.tree.links
+        left = {}
+        for pool in (self.pool, self.pool_place):
+            for candidates in pool.values():
+                for node in candidates:
+                    if node.as_pointer() not in self.taken:
+                        left[node.as_pointer()] = node
+        for node in left.values():
+            nodes.remove(node)
+        self.pool, self.pool_place = {}, {}
+        self.tree[self.CHAINS] = json.dumps(self.chains)
+
+        # One call for all positions: set one by one, each runs the tree update like any other value. Locations
+        # are relative to the frame; frames have no parent.
+        loc = np.empty(len(nodes) * 2, dtype=np.float32)
+        nodes.foreach_get("location", loc)
+        for i, node in enumerate(nodes):
+            placed = self.place.get(node.as_pointer())
+            if placed is None:
+                continue
+            x, y = placed[1], placed[2]
+            parent = node.parent
+            if parent is not None:
+                p = self.place.get(parent.as_pointer())
+                px, py = (p[1], p[2]) if p is not None else tuple(parent.location)
+                x, y = x - px, y - py
+            loc[2 * i], loc[2 * i + 1] = x, y
+        nodes.foreach_set("location", loc)
+
+        want = {}
+        for a, b in self.links.pairs:
+            want.setdefault((a.as_pointer(), b.as_pointer()), (a, b))
+        for link in list(links):
+            if want.pop((link.from_socket.as_pointer(), link.to_socket.as_pointer()), None) is None:
+                links.remove(link)
+        for a, b in want.values():
+            links.new(a, b)
 
     def link(self, src, dst):
         if src is not None:
@@ -1146,31 +1423,30 @@ class _PSDBuilder:
 
     def math(self, op, a, b, y, frame, item, label=None):
         node = self.new('ShaderNodeMath', self.x, y, frame, item, label)
-        node.operation = op
+        _set(node, "operation", op)
         for sock, val in zip(node.inputs, (a, b)):
             if isinstance(val, bpy.types.NodeSocket):
                 self.links.new(val, sock)
             else:
-                sock.default_value = val
+                _set(sock, "default_value", val)
         self.x += self.COLUMN
         return node.outputs[0]
 
     def group_node(self, tree, y, frame, item, label=None, **inputs):
-        node = self.new('ShaderNodeGroup', self.x, y, frame, item, label)
-        node.node_tree = tree
-        node.width = 180
+        node = self.new('ShaderNodeGroup', self.x, y, frame, item, label, tree=tree)
+        _set(node, "width", 180)
         for name, val in inputs.items():
             if isinstance(val, bpy.types.NodeSocket):
                 self.links.new(val, node.inputs[name])
             elif val is not None:
-                node.inputs[name].default_value = val
+                _set(node.inputs[name], "default_value", val)
         self.x += self.COLUMN
         return node
 
     def frame(self, item, y):
         frame = self.new('NodeFrame', self.x, y, item=item, label=item.name)
-        frame.use_custom_color = True
-        frame.color = (0.2, 0.3, 0.4) if item.layer_type != 'GROUP' else (0.4, 0.3, 0.2)
+        _set(frame, "use_custom_color", True)
+        _set(frame, "color", (0.2, 0.3, 0.4) if item.layer_type != 'GROUP' else (0.4, 0.3, 0.2))
         return frame
 
     def sequenced_uv(self, uv, y, frame, item):
@@ -1182,14 +1458,15 @@ class _PSDBuilder:
         the SVM stack together; past ~25 layers it overflowed and the whole
         material rendered black. Scaling the UV by max(alpha, 1), which is
         always 1, makes each layer wait for the one below it. Harmless in EEVEE.
+        Built only where it's needed (SEQUENCE_GATES).
         """
-        if uv is None or self.sequence is None:
+        if not SEQUENCE_GATES or uv is None or self.sequence is None:
             return uv
         key = (uv.as_pointer(), self.sequence.as_pointer())
         if key not in self._sequenced:
             gate = self.math('MAXIMUM', self.sequence, 1.0, y - 450, frame, item, "Sequence")
             node = self.new('ShaderNodeVectorMath', self.x, y - 450, frame, item, "Sequence")
-            node.operation = 'SCALE'
+            _set(node, "operation", 'SCALE')
             self.links.new(uv, node.inputs[0])
             self.links.new(gate, node.inputs['Scale'])
             self._sequenced[key] = node.outputs['Vector']
@@ -1197,20 +1474,38 @@ class _PSDBuilder:
 
     def texture(self, image, label, y, frame, item, uv, is_mask):
         uv = self.sequenced_uv(uv, y, frame, item)
+        cold = self.atlas.get(image.name) if image is not None and uv else None
+        if cold is not None:
+            # Its tile in an atlas: the UV wrapped into 0-1 (as the image's own Repeat would), moved onto the tile
+            wrap = self.new('ShaderNodeVectorMath', self.x - 340, y - 140, frame, item, role=f"{label} Wrap")
+            _set(wrap, "operation", 'FRACTION')
+            self.links.new(uv, wrap.inputs[0])
+            shift = self.new('ShaderNodeVectorMath', self.x - 170, y - 140, frame, item, role=f"{label} Tile")
+            _set(shift, "operation", 'ADD')
+            self.links.new(wrap.outputs[0], shift.inputs[0])
+            _set(shift.inputs[1], "default_value", atlas.offset(cold[1]))
+            uv = shift.outputs[0]
         node = self.new('ShaderNodeTexImage', self.x, y, frame, item, label)
-        node.image = image
-        node.interpolation = get_interpolation_mode(self.props)
+        _set(node, "image", cold[0] if cold is not None else image)
+        _set(node, "interpolation", get_interpolation_mode(self.props))
         if uv:
             self.links.new(uv, node.inputs['Vector'])
         if image:
             ui_ops._set_colorspace(image, 'Non-Color' if is_mask else 'sRGB')
+        # The layer image itself, held as a pointer: no node samples it, and an image without users isn't saved
+        # with the .blend (reopened, the layer would have had nothing to load or paint on)
+        if cold is not None:
+            if node.get("bpsd_atlas_of") != image:
+                node["bpsd_atlas_of"] = image
+        elif "bpsd_atlas_of" in node:
+            del node["bpsd_atlas_of"]
         return node
 
     def item_uv(self, item, y, frame, uv):
         if not item.uv_override:
             return uv
         node = self.new('ShaderNodeUVMap', self.x, y - 200, frame, item, f"UV: {item.uv_override}")
-        node.uv_map = item.uv_override
+        _set(node, "uv_map", item.uv_override)
         return node.outputs['UV']
 
     def mask(self, index, item, y, frame, uv):
@@ -1248,17 +1543,17 @@ class _PSDBuilder:
 
         if item.layer_type == 'ADJUSTMENT':
             rgb = self.new('ShaderNodeRGB', self.x, y, frame, item, "Adj Color")
-            rgb.outputs[0].default_value = (*item.adj_vis_color, 1.0)
+            _set(rgb.outputs[0], "default_value", (*item.adj_vis_color, 1.0))
             val = self.new('ShaderNodeValue', self.x, y - 200, frame, item, "Adj Alpha")
-            val.outputs[0].default_value = item.adj_vis_alpha
+            _set(val.outputs[0], "default_value", item.adj_vis_alpha)
             self.x += self.COLUMN
             return self.encode(rgb.outputs[0], y, frame, item), val.outputs[0]
 
         # Unloaded or unreadable layer
         rgb = self.new('ShaderNodeRGB', self.x, y, frame, item, "Placeholder")
-        rgb.outputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
-        val = self.new('ShaderNodeValue', self.x, y - 200, frame, item)
-        val.outputs[0].default_value = 1.0
+        _set(rgb.outputs[0], "default_value", (1.0, 1.0, 1.0, 1.0))
+        val = self.new('ShaderNodeValue', self.x, y - 200, frame, item, role="Placeholder Alpha")
+        _set(val.outputs[0], "default_value", 1.0)
         self.x += self.COLUMN
         return rgb.outputs[0], val.outputs[0]
 
@@ -1278,7 +1573,7 @@ class _PSDBuilder:
     def levels(self, item, settings, below, y, frame):
         # Always a node, even when it changes nothing: edits refill it in place (update_levels_preview)
         node = self.new('ShaderNodeRGBCurve', self.x, y, frame, item, "Levels")
-        node.width = 240
+        _set(node, "width", 240)
         node["bpsd_levels"] = True
         fill_rgb_curves(node, levels_tables(settings))
         self.links.new(below, node.inputs['Color'])
@@ -1296,7 +1591,7 @@ class _PSDBuilder:
         if all(abs(v - x) < 1e-6 for table in tables for x, v in table):
             return below
         node = self.new('ShaderNodeRGBCurve', self.x, y, frame, item, "Curves")
-        node.width = 240
+        _set(node, "width", 240)
         fill_rgb_curves(node, tables)
         self.links.new(below, node.inputs['Color'])
         self.x += self.COLUMN + 60
@@ -1305,14 +1600,14 @@ class _PSDBuilder:
     def gradient_map(self, item, settings, below, y, frame):
         # Photoshop looks up 0.3 R + 0.59 G + 0.11 B of the sRGB values
         lum = self.new('ShaderNodeVectorMath', self.x, y, frame, item, "Luminance")
-        lum.operation = 'DOT_PRODUCT'
+        _set(lum, "operation", 'DOT_PRODUCT')
         self.links.new(below, lum.inputs[0])
-        lum.inputs[1].default_value = (0.3, 0.59, 0.11)
+        _set(lum.inputs[1], "default_value", (0.3, 0.59, 0.11))
         self.x += self.COLUMN
 
         # The ramp holds linear colours so it displays right in the editor
         node = self.new('ShaderNodeValToRGB', self.x, y, frame, item, "Gradient Map")
-        node.width = 240
+        _set(node, "width", 240)
         fill_gradient_ramp(node.color_ramp, settings)
         self.links.new(lum.outputs['Value'], node.inputs['Fac'])
         self.x += self.COLUMN + 60
@@ -1333,7 +1628,7 @@ class _PSDBuilder:
         acc = (0.0, 0.0, 0.0)
         if ranges:
             sep = self.new('ShaderNodeSeparateColor', self.x, y - 200, frame, item, "Pixel Hue")
-            sep.mode = 'HSL'
+            _set(sep, "mode", 'HSL')
             self.links.new(below, sep.inputs[0])
             self.x += self.COLUMN
             for r in ranges:
@@ -1377,7 +1672,7 @@ class _PSDBuilder:
 
     def mix_color(self, fac, a, b, y, frame, item, label):
         mix = self.new('ShaderNodeMix', self.x, y, frame, item, label)
-        mix.data_type = 'RGBA'
+        _set(mix, "data_type", 'RGBA')
         self.link(fac, _sock(mix.inputs, 'Factor_Float'))
         self.link(a, _sock(mix.inputs, 'A_Color'))
         self.link(b, _sock(mix.inputs, 'B_Color'))
@@ -1392,6 +1687,23 @@ class _PSDBuilder:
                 units[-1][2].append((index, item))
             else:
                 units.append((index, item, []))
+
+        # Places in the stack, bottom up, for new(): taken back by place first when this group holds the same
+        # layers as at the last build
+        owner = self.props.layer_list[parent_index] if parent_index >= 0 else None
+        parent = self.slots.get(owner.as_pointer(), "") if owner is not None else ""
+        chain = "root" if owner is None else (str(owner.layer_id) if owner.layer_id > 0 else "@" + parent)
+        ids = [[item.layer_id] + [clip.layer_id for _, clip in clips] for _, item, clips in units]
+        previous = self.previous_chains.get(chain)
+        by_place = previous is not None and sorted(i for u in previous for i in u) == sorted(i for u in ids for i in u)
+        self.chains[chain] = ids
+        for position, (index, item, clips) in enumerate(units):
+            slot = f"{parent}/{position}"
+            self.slots[item.as_pointer()] = slot
+            self.by_place[item.as_pointer()] = by_place
+            for k, (_, clip) in enumerate(clips):
+                self.slots[clip.as_pointer()] = f"{slot}c{k}"
+                self.by_place[clip.as_pointer()] = by_place
 
         for index, item, clips in units:
             backdrop = self.unit(index, item, clips, backdrop, y, uv)
@@ -1446,9 +1758,12 @@ class _PSDBuilder:
             return color, alpha
 
         bg_color, bg_alpha = backdrop
+        if not adjusts and unit_blend_mode(item) == 'NORMAL':
+            return self.composite_normal(bg_color, bg_alpha, color, alpha, y, frame, item)
         blended = self.group_node(blend_group(unit_blend_mode(item)), y, frame, item,
                                   "Blend", Backdrop=bg_color, Layer=color)
         blended["bpsd_blend"] = True
+        blended["bpsd_unit"] = not adjusts
         if adjusts:
             # Recolours what is there, never adds coverage
             return self.mix_color(alpha, bg_color, blended.outputs['Color'], y, frame, item, "Adjust"), bg_alpha
@@ -1456,6 +1771,17 @@ class _PSDBuilder:
                                Backdrop=bg_color, **{"Backdrop Alpha": bg_alpha},
                                Layer=color, **{"Layer Alpha": alpha},
                                Blended=blended.outputs['Color'])
+        return comp.outputs['Color'], comp.outputs['Alpha']
+
+    def composite_normal(self, bg_color, bg_alpha, color, alpha, y, frame, item, label="Composite", unit=True):
+        """A Normal layer over the backdrop: no blend group. For a unit (the layer's own mode, not an effect
+        part's) the update operator rebuilds when the mode changes: bpsd_normal here, bpsd_unit on the blend group
+        of the other modes."""
+        comp = self.group_node(composite_normal_group(), y, frame, item, label,
+                               Backdrop=bg_color, **{"Backdrop Alpha": bg_alpha},
+                               Layer=color, **{"Layer Alpha": alpha})
+        if unit:
+            comp["bpsd_normal"] = True
         return comp.outputs['Color'], comp.outputs['Alpha']
 
     def effect_layer(self, state, amount, part, y, frame, item):
@@ -1466,6 +1792,8 @@ class _PSDBuilder:
         color, alpha = state
         fx_color = (*part.get("color", (0.0, 0.0, 0.0)), 1.0)
         k = self.math('MULTIPLY', amount, part["opacity"], y, frame, item, "Effect Opacity")
+        if part.get("mode", 'NORMAL') == 'NORMAL':
+            return self.composite_normal(color, alpha, fx_color, k, y, frame, item, "Effect", unit=False)
         blended = self.group_node(blend_group(part.get("mode", 'NORMAL')), y, frame, item, "Effect Blend",
                                   Backdrop=color, Layer=fx_color)
         comp = self.group_node(composite_group(), y, frame, item, "Effect",
@@ -1538,13 +1866,16 @@ class _PSDBuilder:
         outside = layers(outside, "outer_glow", y=y - 300)
 
         fill = self.new('ShaderNodeValue', self.x, y - 200, frame, item, "Fill")
-        fill.outputs[0].default_value = fill_opacity(item)
+        _set(fill.outputs[0], "default_value", fill_opacity(item))
         if children is not None:
             inside = self.pass_through_content(item, children, under, shape, fill.outputs[0], y, frame, uv)
+        elif unit_blend_mode(item) == 'NORMAL':
+            inside = self.composite_normal(under[0], under[1], color, fill.outputs[0], y, frame, item)
         else:
             blended = self.group_node(blend_group(unit_blend_mode(item)), y, frame, item,
                                       "Blend", Backdrop=under[0], Layer=color)
             blended["bpsd_blend"] = True
+            blended["bpsd_unit"] = True
             comp = self.group_node(composite_group(), y, frame, item, "Composite",
                                    Backdrop=under[0], **{"Backdrop Alpha": under[1]},
                                    Layer=color, **{"Layer Alpha": fill.outputs[0]},
@@ -1644,13 +1975,196 @@ def _ensure_interface(ng):
             item.socket_type = socket_type
 
 
+# --- texture slots -------------------------------------------------------------------------------------------------
+# One material can sample only so many images: the GPU's per-shader limit (32 on most desktop GPUs under OpenGL) less
+# the two EEVEE keeps for itself (measured in Material Preview, Blender 5.2, RX 9070 XT: 30 images draw, 31 are pink).
+# Past it the whole material draws pink. Every loaded layer, mask and effects page is one; colour ramps and curves
+# share one more.
+
+# Tests set this to try the atlases where the GPU wouldn't need them, or without one
+TEXTURE_LIMIT_OVERRIDE = None
+
+
+def texture_limit():
+    """Images one material can sample, or None when there is no GPU to ask (background mode)."""
+    if TEXTURE_LIMIT_OVERRIDE is not None:
+        return TEXTURE_LIMIT_OVERRIDE
+    if bpy.app.background:
+        return None
+    try:
+        import gpu
+        return gpu.capabilities.max_textures_frag_get() - 2
+    except Exception:
+        return None
+
+
+def _tree_textures(tree, images, seen):
+    """Add the images tree samples (nested groups included) to images; True if it has colour ramps or curves."""
+    if tree is None or tree.name in seen:
+        return False
+    seen.add(tree.name)
+    band = False
+    for node in tree.nodes:
+        if node.type == 'TEX_IMAGE':
+            if node.image is not None:
+                images.add(node.image.name)
+                if node.image.source == 'TILED':
+                    images.add(node.image.name + "\0tile map")     # a tiled image is an array and its tile map
+        elif node.type in {'VALTORGB', 'CURVE_RGB', 'CURVE_VEC', 'CURVE_FLOAT'}:
+            band = True
+        elif node.type == 'GROUP':
+            band = _tree_textures(node.node_tree, images, seen) or band
+    return band
+
+
+def texture_use(ng, exclude=()):
+    """Textures the fullest material drawing ng samples (ng alone if no material uses it). exclude: image names
+    not to count."""
+    trees = [m.node_tree for m in bpy.data.materials
+             if m.node_tree and any(n.type == 'GROUP' and n.node_tree == ng for n in m.node_tree.nodes)] or [ng]
+    worst = 0
+    for tree in trees:
+        images = set()
+        band = _tree_textures(tree, images, set())
+        images.difference_update(exclude)
+        worst = max(worst, len(images) + int(band))
+    return worst
+
+
+def sync_psd_preview(ng, props, on):
+    """The flattened PSD image is only sampled while the output shows it: it would hold a texture slot."""
+    img = bpy.data.images.get(props.active_psd_image) if on and props.active_psd_image != 'NONE' else None
+    for node in ng.nodes:
+        if node.get("bpsd_psd_preview") and node.image != img:
+            node.image = img
+
+
+# --- atlases ---------------------------------------------------------------------------------------------------
+# Past the texture limit, layers are sampled from UDIM atlases (see atlas.py) until the material fits: first the
+# layers selected longest ago, never the selected layer or its mask (painting needs their own textures) or 16/32-bit
+# ones. The plan - {image name: "color" or "mask"} - is kept on the node group; selecting a layer that's in it builds
+# again without it. Each such layer samples its tile through two nodes (UV wrapped into 0-1, moved onto the tile).
+
+ATLAS_KEY = "bpsd_atlas_plan"
+# Layer images (atlas.ident) selected lately, the last most recent: the atlases take the others first
+_recent = []
+
+
+def note_recent(image):
+    if image is None:
+        return
+    key = atlas.ident(image)
+    if key in _recent:
+        _recent.remove(key)
+    _recent.append(key)
+    del _recent[:-64]
+
+
+def _plan_of(ng):
+    try:
+        plan = json.loads(ng.get(ATLAS_KEY, "{}"))
+        return plan if isinstance(plan, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _hot_images(props):
+    """The images the selection paints on, which must be textures of their own (temp channels never go into an
+    atlas)."""
+    index = props.active_layer_index
+    if not (0 <= index < len(props.layer_list)):
+        return []
+    item = props.layer_list[index]
+    found = []
+    for is_mask in (False, True):
+        img = ui_ops.find_loaded_image(props.active_psd_path, index, is_mask, item.layer_id)
+        if img is not None:
+            found.append(img)
+    return found
+
+
+def _hot_idents(props):
+    return {atlas.ident(img) for img in _hot_images(props)}
+
+
+def _atlas_cost(plan):
+    return 2 * len(set(plan.values()))
+
+
+def _replan(ng, props, plan, limit):
+    """The plan that fits ng's material within limit, given it was built with plan."""
+    if limit is None:
+        return {}
+    used = texture_use(ng)
+    if used <= limit:
+        # Everything fits as textures of its own again: no atlases
+        if plan and used - _atlas_cost(plan) + len(plan) <= limit:
+            return {}
+        return plan
+    hot = _hot_idents(props)
+    candidates = {}
+    for node in ng.nodes:
+        img = node.image if node.type == 'TEX_IMAGE' else None
+        if img is None or img.get("psd_path") != props.active_psd_path or not atlas.eligible(img):
+            continue
+        key = atlas.ident(img)
+        if key not in hot and key not in plan:
+            candidates[key] = img
+    recency = {key: i for i, key in enumerate(_recent)}
+    order = sorted(candidates.items(), key=lambda kv: (kv[1].is_dirty, recency.get(kv[0], -1)))
+    new, kinds, over = dict(plan), set(plan.values()), used - limit
+    start = over
+    for key, img in order:
+        if over <= 0:
+            break
+        kind = atlas.kind_of(img)
+        new[key] = kind
+        over -= 1
+        if kind not in kinds:
+            kinds.add(kind)
+            over += 2
+    return new if over < start else plan
+
+
+def ensure_selection_direct(props):
+    """Give the selected layer its own texture again if it's in an atlas: painting needs one. True if rebuilt."""
+    hot = _hot_images(props)
+    for img in hot:
+        note_recent(img)
+    ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(props.active_psd_path))
+    if ng is None or not any(atlas.ident(img) in _plan_of(ng) for img in hot):
+        return False
+    build_psd_tree(ng, props)
+    return True
+
+
 def build_psd_tree(ng, props, layout=None):
-    """(Re)generate the composite inside ng. Loads nothing; images must be in place.
+    """(Re)generate the composite inside ng, in place (see the top of the file). Loads nothing; images must be in place.
 
     layout: fx_preview.prepare()'s result when the caller already has it; otherwise effects are baked here.
+    Past the GPU's texture limit, builds again with layers in atlases (see ATLAS_KEY).
     """
+    from . import gpu_comp
+    if gpu_comp.active(props):
+        # The stack is composited on the GPU into one image (gpu_comp), effects from the same baked pages; no
+        # atlases
+        if layout is None:
+            layout = fx_preview.prepare(props)
+        _build_psd_tree(ng, props, layout, {}, gpu_tree=True)
+        gpu_comp.request(props)
+        return
     if layout is None:
         layout = fx_preview.prepare(props)
+    hot = _hot_idents(props)
+    images = atlas.images_of(props.active_psd_path)
+    plan = {key: kind for key, kind in _plan_of(ng).items() if key not in hot and key in images}
+    _build_psd_tree(ng, props, layout, plan)
+    new_plan = _replan(ng, props, plan, texture_limit())
+    if new_plan != plan:
+        _build_psd_tree(ng, props, layout, new_plan)
+
+
+def _build_psd_tree(ng, props, layout, plan, gpu_tree=False):
     # Only the nodes: clearing the interface as well deletes the group's
     # sockets, and with them every link from the group node in the material
     # (Out Color -> Base Color etc.). Recreating same-named sockets does not
@@ -1659,29 +2173,39 @@ def build_psd_tree(ng, props, layout=None):
     for node in ng.nodes:
         if node.get("bpsd_output_toggle"):
             preview_on = node.inputs['Factor'].default_value
-    ng.nodes.clear()
+    if ng.get("bpsd_graph_version") != GRAPH_VERSION:
+        ng.nodes.clear()            # another version's nodes: nothing to take back, and one call removes them all
     _ensure_interface(ng)
 
     ng["bpsd_structure_signature"] = props.structure_signature
     ng["bpsd_graph_version"] = GRAPH_VERSION
+    ng["bpsd_gpu"] = gpu_tree
+    if not gpu_tree and "bpsd_gpu_images" in ng:
+        del ng["bpsd_gpu_images"]           # the GPU tree's image references (gpu_comp.keep_images)
     ng[fx_preview.ASSIGN_KEY] = layout.assign_json()
 
-    nodes = ng.nodes
-    links = ng.links
-
-    input_node = nodes.new('NodeGroupInput')
-    input_node.location = (-700, 0)
-
     b = _PSDBuilder(ng, props)
+    b.atlas = atlas.ensure(props.active_psd_path, plan)
+    ng[ATLAS_KEY] = json.dumps(plan)
+    links = b.links
+    input_node = b.new('NodeGroupInput', -700, 0, role="Group Input")
+
     b.fx = layout
     b.x = -400
-    result = b.stack(-1, None, 0, input_node.outputs['UV'])
+    if gpu_tree:
+        from . import gpu_comp
+        result = gpu_comp.build_nodes(b, props, input_node.outputs['UV'])
+        final_col, final_alp = result
+    else:
+        result = b.stack(-1, None, 0, input_node.outputs['UV'])
 
-    if result is None:
-        rgb = b.new('ShaderNodeRGB', b.x, 0)
-        rgb.outputs[0].default_value = (0.0, 0.0, 0.0, 1.0)
-        val = b.new('ShaderNodeValue', b.x, -200)
-        val.outputs[0].default_value = 0.0
+    if gpu_tree:
+        pass
+    elif result is None:
+        rgb = b.new('ShaderNodeRGB', b.x, 0, role="Empty Color")
+        _set(rgb.outputs[0], "default_value", (0.0, 0.0, 0.0, 1.0))
+        val = b.new('ShaderNodeValue', b.x, -200, role="Empty Alpha")
+        _set(val.outputs[0], "default_value", 0.0)
         b.x += b.COLUMN
         final_col, final_alp = rgb.outputs[0], val.outputs[0]
     else:
@@ -1691,105 +2215,91 @@ def build_psd_tree(ng, props, layout=None):
         # before its shaders, holding every layer's colour values until then;
         # on a big stack that overflowed the SVM stack. Tying the alpha to the
         # colour keeps evaluation one layer at a time. max(colour, 1) is 1.
-        gate = b.math('MAXIMUM', final_col, 1.0, -200, None, None, "Sequence")
-        final_alp = b.math('MULTIPLY', final_alp, gate, -200, None, None, "Alpha")
+        if SEQUENCE_GATES:
+            gate = b.math('MAXIMUM', final_col, 1.0, -200, None, None, "Sequence")
+            final_alp = b.math('MULTIPLY', final_alp, gate, -200, None, None, "Alpha")
 
     end_x = b.x
 
-    output_node = nodes.new('NodeGroupOutput')
-    output_node.location = (end_x + 400, 0)
+    output_node = b.new('NodeGroupOutput', end_x + 1000, 0, role="Group Output")
 
     psd_tex = None
     if props.active_psd_image != 'NONE':
         main_img = bpy.data.images.get(props.active_psd_image)
         if main_img:
-            psd_tex = nodes.new('ShaderNodeTexImage')
-            psd_tex.image = main_img
-            psd_tex.label = "PSD Preview"
-            psd_tex.interpolation = get_interpolation_mode(props)
-            psd_tex.location = (end_x - 100, 300)
+            psd_tex = b.new('ShaderNodeTexImage', end_x - 100, 300, label="PSD Preview")
+            _set(psd_tex, "image", main_img if preview_on > 0.5 else None)
+            _set(psd_tex, "interpolation", get_interpolation_mode(props))
             psd_tex["bpsd_psd_preview"] = True
 
-    output_mix = nodes.new('ShaderNodeMix')
-    output_mix.data_type = 'RGBA'
-    output_mix.blend_type = 'MIX'
-    output_mix.label = "Output Toggle"
-    output_mix.location = (end_x + 150, 100)
+    output_mix = b.new('ShaderNodeMix', end_x + 150, 100, label="Output Toggle")
+    _set(output_mix, "data_type", 'RGBA')
+    _set(output_mix, "blend_type", 'MIX')
     output_mix["bpsd_output_toggle"] = True
-    _sock(output_mix.inputs, 'Factor_Float').default_value = preview_on
+    _set(_sock(output_mix.inputs, 'Factor_Float'), "default_value", preview_on)
 
     links.new(final_col, _sock(output_mix.inputs, 'A_Color'))
     if psd_tex:
         links.new(psd_tex.outputs['Color'], _sock(output_mix.inputs, 'B_Color'))
     else:
-        _sock(output_mix.inputs, 'B_Color').default_value = (0.5, 0.5, 0.5, 1.0)
+        _set(_sock(output_mix.inputs, 'B_Color'), "default_value", (0.5, 0.5, 0.5, 1.0))
 
     mix_result = _sock(output_mix.outputs, 'Result_Color')
 
     # Stencil view: while the stencil mask is what's being painted (paint_mask_ops), its unselected (black) parts
-    # are tinted red over the result, like Photoshop's Quick Mask. The image node also makes the stencil a paint
-    # slot of the material, so Material mode can paint it.
+    # are tinted red over the result, like Photoshop's Quick Mask. The stencil is painted as a single image, so the
+    # node only holds it (and a texture slot) while it is shown: paint_mask_ops.sync_nodes sets the image and the
+    # view value below.
     from . import paint_mask_ops
-    import_stencil = paint_mask_ops.stencil_image()
-    stencil_tex = nodes.new('ShaderNodeTexImage')
-    stencil_tex.image = import_stencil
-    stencil_tex.label = "Stencil"
-    stencil_tex.interpolation = get_interpolation_mode(props)
-    stencil_tex.location = (end_x + 150, 450)
+    stencil_tex = b.new('ShaderNodeTexImage', end_x + 150, 450, label="Stencil")
+    _set(stencil_tex, "interpolation", get_interpolation_mode(props))
     stencil_tex[paint_mask_ops.NODE_KEY] = True
     links.new(input_node.outputs['UV'], stencil_tex.inputs['Vector'])
-    stencil_on = nodes.new('ShaderNodeValue')
-    stencil_on.label = "Stencil View"
-    stencil_on.location = (end_x + 150, 150)
-    stencil_on.outputs[0].default_value = 1.0 if (props.stencil_is_target and import_stencil is not None) else 0.0
+    stencil_on = b.new('ShaderNodeValue', end_x + 150, 150, label="Stencil View")
     stencil_on[paint_mask_ops.VIEW_KEY] = True
-    unselected = nodes.new('ShaderNodeMath')
-    unselected.operation = 'SUBTRACT'
-    unselected.location = (end_x + 400, 500)
-    unselected.inputs[0].default_value = 1.0
+    unselected = b.new('ShaderNodeMath', end_x + 400, 500, role="Stencil Unselected")
+    _set(unselected, "operation", 'SUBTRACT')
+    _set(unselected.inputs[0], "default_value", 1.0)
     links.new(stencil_tex.outputs['Color'], unselected.inputs[1])
-    tint = nodes.new('ShaderNodeMath')
-    tint.operation = 'MULTIPLY'
-    tint.location = (end_x + 400, 350)
+    tint = b.new('ShaderNodeMath', end_x + 400, 350, role="Stencil On")
+    _set(tint, "operation", 'MULTIPLY')
     links.new(unselected.outputs[0], tint.inputs[0])
     links.new(stencil_on.outputs[0], tint.inputs[1])
-    half = nodes.new('ShaderNodeMath')
-    half.operation = 'MULTIPLY'
-    half.location = (end_x + 550, 350)
+    half = b.new('ShaderNodeMath', end_x + 550, 350, role="Stencil Half")
+    _set(half, "operation", 'MULTIPLY')
     links.new(tint.outputs[0], half.inputs[0])
-    half.inputs[1].default_value = 0.5
-    stencil_mix = nodes.new('ShaderNodeMix')
-    stencil_mix.data_type = 'RGBA'
-    stencil_mix.blend_type = 'MIX'
-    stencil_mix.label = "Stencil Tint"
-    stencil_mix.location = (end_x + 700, 100)
+    _set(half.inputs[1], "default_value", 0.5)
+    stencil_mix = b.new('ShaderNodeMix', end_x + 700, 100, label="Stencil Tint")
+    _set(stencil_mix, "data_type", 'RGBA')
+    _set(stencil_mix, "blend_type", 'MIX')
     links.new(half.outputs[0], _sock(stencil_mix.inputs, 'Factor_Float'))
     links.new(mix_result, _sock(stencil_mix.inputs, 'A_Color'))
-    _sock(stencil_mix.inputs, 'B_Color').default_value = (1.0, 0.0, 0.0, 1.0)
+    _set(_sock(stencil_mix.inputs, 'B_Color'), "default_value", (1.0, 0.0, 0.0, 1.0))
     mix_result = _sock(stencil_mix.outputs, 'Result_Color')
-    output_node.location = (end_x + 1000, 0)
 
     links.new(mix_result, output_node.inputs['Out Color'])
     links.new(final_alp, output_node.inputs['Out Alpha'])
 
-    transparent = nodes.new('ShaderNodeBsdfTransparent')
-    transparent.location = (end_x, -200)
-    transparent.label = "Transparent"
-
-    emission = nodes.new('ShaderNodeEmission')
-    emission.location = (end_x, -350)
-    emission.label = "Color Emission"
+    emission = b.new('ShaderNodeEmission', end_x, -350, label="Color Emission")
     links.new(mix_result, emission.inputs['Color'])
 
-    mix_shader = nodes.new('ShaderNodeMixShader')
-    mix_shader.location = (end_x + 200, -250)
-    mix_shader.label = "Alpha Mix"
-    links.new(final_alp, mix_shader.inputs['Fac'])
-    links.new(transparent.outputs['BSDF'], mix_shader.inputs[1])
-    links.new(emission.outputs['Emission'], mix_shader.inputs[2])
-    links.new(mix_shader.outputs['Shader'], output_node.inputs['Out Shader'])
+    # See OPAQUE_KEY
+    opaque = result is not None and composite_opaque(props)
+    ng[OPAQUE_KEY] = opaque
+    if opaque:
+        links.new(emission.outputs['Emission'], output_node.inputs['Out Shader'])
+    else:
+        transparent = b.new('ShaderNodeBsdfTransparent', end_x, -200, label="Transparent")
+        mix_shader = b.new('ShaderNodeMixShader', end_x + 200, -250, label="Alpha Mix")
+        links.new(final_alp, mix_shader.inputs['Fac'])
+        links.new(transparent.outputs['BSDF'], mix_shader.inputs[1])
+        links.new(emission.outputs['Emission'], mix_shader.inputs[2])
+        links.new(mix_shader.outputs['Shader'], output_node.inputs['Out Shader'])
 
+    b.finish()
+    atlas.drop_unused(props.active_psd_path)
     fx_preview.drop_unused_pages(props, layout)
+    paint_mask_ops.sync_nodes(props)
     try:
         ui_ops.keep_paint_target(bpy.context, props)
     except Exception as e:
@@ -1807,6 +2317,8 @@ class BPSD_OT_create_psd_nodes(bpy.types.Operator):
     # drop a PSD group, UV node and Material Output into that object's
     # material. Only the Make Nodes button should touch a material.
     wire_material: bpy.props.BoolProperty(default=True, options={'SKIP_SAVE', 'HIDDEN'}) # type: ignore
+    # Only load layers with no image yet (after a layer stack edit: the loaded ones kept their pixels)
+    only_missing: bpy.props.BoolProperty(default=False, options={'SKIP_SAVE', 'HIDDEN'}) # type: ignore
 
     def execute(self, context):
         props = context.scene.bpsd_props
@@ -1815,7 +2327,7 @@ class BPSD_OT_create_psd_nodes(bpy.types.Operator):
             self.report({'ERROR'}, "No PSD loaded.")
             return {'CANCELLED'}
 
-        bpy.ops.bpsd.load_all_layers('EXEC_DEFAULT')
+        bpy.ops.bpsd.load_all_layers('EXEC_DEFAULT', only_missing=self.only_missing)
 
         group_name = ui_ops.get_psd_group_name(props.active_psd_path)
         ng = bpy.data.node_groups.get(group_name)
@@ -1998,6 +2510,11 @@ class BPSD_OT_update_psd_nodes(bpy.types.Operator):
         # Through in the sidebar, need new nodes rather than new values. The
         # images are already loaded, so rebuild in place.
         rebuild = ng.get("bpsd_graph_version") != GRAPH_VERSION
+        # A change that lets the stack be see-through, or stops it, swaps Out Shader's nodes (see OPAQUE_KEY)
+        rebuild = rebuild or bool(ng.get(OPAQUE_KEY, False)) != composite_opaque(props)
+        # GPU compositing switched on or off, or the file came to need (or stopped needing) the node tree
+        from . import gpu_comp
+        rebuild = rebuild or gpu_comp.is_gpu_tree(ng) != gpu_comp.active(props)
         for node in ng.nodes:
             lid = node.get("bpsd_layer_id", 0)
             if not rebuild and node.type == 'FRAME' and "bpsd_isolated" in node and lid in layer_map:
@@ -2027,7 +2544,12 @@ class BPSD_OT_update_psd_nodes(bpy.types.Operator):
                 else:
                     target_image = ui_ops.find_loaded_image(props.active_psd_path, -1, False, item.layer_id)
 
-                if target_image and node.image != target_image:
+                if "bpsd_atlas_of" in node:
+                    # Sampled from an atlas (see ATLAS_KEY): another image means another plan
+                    if target_image and target_image != node["bpsd_atlas_of"]:
+                        build_psd_tree(ng, props)
+                        return {'FINISHED'}
+                elif target_image and node.image != target_image:
                     node.image = target_image
 
             elif node.type == 'FRAME':
@@ -2055,7 +2577,29 @@ class BPSD_OT_update_psd_nodes(bpy.types.Operator):
             elif node.type == 'GROUP' and node.get("bpsd_blend"):
                 tree = blend_group(unit_blend_mode(item))
                 if node.node_tree != tree:
+                    if node.get("bpsd_unit") and unit_blend_mode(item) == 'NORMAL':
+                        # Normal layers composite without a blend group (composite_normal)
+                        build_psd_tree(ng, props)
+                        return {'FINISHED'}
+                    # The node's keys name its group (_PSDBuilder.new): renamed with it, the next build takes it back
+                    for key in ("bpsd_key", "bpsd_place"):
+                        if key in node and node.node_tree is not None:
+                            node[key] = node[key].replace(f"|{node.node_tree.name}#", f"|{tree.name}#")
                     node.node_tree = tree
 
+            elif node.type == 'GROUP' and node.get("bpsd_normal") and unit_blend_mode(item) != 'NORMAL':
+                build_psd_tree(ng, props)
+                return {'FINISHED'}
+
+        if gpu_comp.is_gpu_tree(ng):
+            # Opacity, visibility, blend modes, images, adjustments: all in the composite. Effects whose layer
+            # changed are baked again first, as for the node tree (refresh_effects composites again after)
+            gpu_comp.set_paint_target(props, ui_ops.paint_target_image(props))
+            fx_preview.refresh_effects(props, ng)
+            gpu_comp.request(props)
+            return {'FINISHED'}
         fx_preview.refresh_effects(props, ng)
+        if _plan_of(ng):
+            # Layers reloaded from the PSD need their tiles written again
+            atlas.refresh(props.active_psd_path)
         return {'FINISHED'}

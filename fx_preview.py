@@ -507,11 +507,12 @@ class Layout:
 
     assign:   {layer key: {part: [page image, channels]}}, what the tree is built from
     windows:  {layer key: {part: [u0, v0, u1, v1]}}, the windowed parts' rectangles in UV
+    rects:    {layer key: {part: [x0, y0, x1, y1]}}, every part's rectangle in pixels, rows bottom up (gpu_comp)
     contents: {page: [(channels, rect, maps, tag, canvas, layer key)]}
     """
 
     def __init__(self):
-        self.assign, self.windows, self.contents = {}, {}, {}
+        self.assign, self.windows, self.rects, self.contents = {}, {}, {}, {}
 
     def assign_json(self):
         return json.dumps(self.assign, sort_keys=True)
@@ -525,8 +526,9 @@ def _layout(props, entries):
         for part, fx_id, rect, maps, windowed in _parts(drawn, entry):
             p, chans = _place(pages, rect, len(maps))
             L.assign.setdefault(key, {})[part] = [page_name(props, p), chans]
+            y0, y1, x0, x1 = rect
+            L.rects.setdefault(key, {})[part] = [int(x0), int(H - y1), int(x1), int(H - y0)]
             if windowed:
-                y0, y1, x0, x1 = rect
                 L.windows.setdefault(key, {})[part] = [x0 / W, 1.0 - y1 / H, x1 / W, 1.0 - y0 / H]
             settings = entry.fx[fx_id].settings if fx_id is not None else "shape"
             L.contents.setdefault(p, []).append(
@@ -632,7 +634,13 @@ def refresh_effects(props, ng, only=None):
     if ng is None or ASSIGN_KEY not in ng:
         return
     L = prepare(props, only)
-    if L.assign_json() != ng[ASSIGN_KEY]:
+    from . import gpu_comp
+    if gpu_comp.is_gpu_tree(ng):
+        # The GPU composite reads pages and rectangles from its recipe: no tree to rebuild, just run it again
+        if L.assign_json() != ng[ASSIGN_KEY]:
+            ng[ASSIGN_KEY] = L.assign_json()
+        gpu_comp.request(props)
+    elif L.assign_json() != ng[ASSIGN_KEY]:
         from . import node_ops
         node_ops.build_psd_tree(ng, props, layout=L)
     else:
@@ -661,6 +669,10 @@ def live_refresh(props, ng, indices):
             _patch_page(props, p, members, changed)
             wrote = True
     set_windows(ng, L.windows)
+    if wrote:
+        from . import gpu_comp
+        if gpu_comp.is_gpu_tree(ng):
+            gpu_comp.effects_changed(props.active_psd_path)
     return wrote
 
 

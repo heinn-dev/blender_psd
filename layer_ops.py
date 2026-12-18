@@ -12,6 +12,7 @@ import bpy
 import numpy as np
 
 from . import psd_engine
+from . import stack_undo
 from . import ps_bridge
 from . import sync_prefs
 from . import ui_ops
@@ -75,6 +76,7 @@ def structure_edit(op, context, what, edit, select_id=None, select_mask=None, pi
     selection). select_mask: whether to select that layer's mask, default the current choice. pixels: the edit
     changed pixels of layers that may be loaded (a mask), so loaded layers are read again; the rest only move.
     """
+    stack_undo.flush()                  # a reload an undo left for later
     props = context.scene.bpsd_props
     psd_path = props.active_psd_path
     if not psd_path or not os.path.exists(psd_path):
@@ -98,13 +100,19 @@ def structure_edit(op, context, what, edit, select_id=None, select_mask=None, pi
     previous = active_item(props)
     previous_id = previous.layer_id if previous else 0
     was_mask = props.active_is_mask
+    # The file as it is now, for Ctrl+Z: the operators push an undo step, stack_undo brings the file back with it
+    revision = props.psd_revision
+    stack_undo.before_edit(psd_path, revision)
     try:
         result = edit(psd_path)
     except Exception as e:
+        stack_undo.no_edit(psd_path, revision)
         op.report({'ERROR'}, f"{what}: {e}")
         return {'CANCELLED'}
     if result is None or result is False:
+        stack_undo.no_edit(psd_path, revision)
         return {'CANCELLED'}
+    props.psd_revision = stack_undo.after_edit(psd_path, revision, pixels)
 
     if to_ps:
         ui_ops.run_photoshop_refresh(psd_path)
@@ -161,7 +169,8 @@ def request_rename(context, layer_id, path, name):
         try:
             override = {"window": window, "screen": window.screen} if window else {}
             with bpy.context.temp_override(**override):
-                bpy.ops.bpsd.rename_layer('EXEC_DEFAULT', layer_id=layer_id, layer_path=path, new_name=name)
+                # True: an undo step, as a click on a stack button makes (Python calls make none)
+                bpy.ops.bpsd.rename_layer('EXEC_DEFAULT', True, layer_id=layer_id, layer_path=path, new_name=name)
         except Exception as e:
             print(f"BPSD: could not rename the layer: {e}")
         return None
@@ -173,7 +182,7 @@ class BPSD_OT_rename_layer(bpy.types.Operator):
     bl_idname = "bpsd.rename_layer"
     bl_label = "Rename Layer"
     bl_description = "Rename the layer in the PSD"
-    bl_options = {'INTERNAL'}
+    bl_options = {'INTERNAL', 'UNDO'}
 
     layer_id: bpy.props.IntProperty() # type: ignore
     layer_path: bpy.props.StringProperty() # type: ignore
@@ -300,7 +309,7 @@ def visible_row_count(props):
 class BPSD_OT_move_layer(bpy.types.Operator):
     bl_idname = "bpsd.move_layer"
     bl_label = "Move Layer"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     direction: bpy.props.EnumProperty(items=[('UP', "Up", ""), ('DOWN', "Down", "")]) # type: ignore
 
@@ -325,7 +334,7 @@ class BPSD_OT_move_layer(bpy.types.Operator):
 class BPSD_OT_add_layer(bpy.types.Operator):
     bl_idname = "bpsd.add_layer"
     bl_label = "New Layer"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     kind: bpy.props.EnumProperty(items=[('LAYER', "Layer", ""), ('GROUP', "Group", "")]) # type: ignore
 
@@ -351,7 +360,7 @@ class BPSD_OT_delete_layer(bpy.types.Operator):
     bl_idname = "bpsd.delete_layer"
     bl_label = "Delete Layer"
     bl_description = "Delete the selected layer (a group with its layers) from the PSD. Blender's undo can't bring it back"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
@@ -380,7 +389,7 @@ class BPSD_OT_delete_layer(bpy.types.Operator):
 class BPSD_OT_group_layer(bpy.types.Operator):
     bl_idname = "bpsd.group_layer"
     bl_label = "Group / Ungroup"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def description(cls, context, properties):
@@ -408,7 +417,7 @@ class BPSD_OT_move_to_group(bpy.types.Operator):
     bl_idname = "bpsd.move_to_group"
     bl_label = "Move to Group"
     bl_description = "Move the selected layer to the top of this group"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     group_id: bpy.props.IntProperty() # type: ignore
     group_path: bpy.props.StringProperty() # type: ignore
@@ -567,7 +576,7 @@ def _layer_alpha(context, index):
 class BPSD_OT_layer_mask(bpy.types.Operator):
     bl_idname = "bpsd.layer_mask"
     bl_label = "Layer Mask"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     mode: bpy.props.EnumProperty(items=MASK_MODES) # type: ignore
 
@@ -629,7 +638,7 @@ class BPSD_OT_mask_button(bpy.types.Operator):
         index = props.active_layer_index
         item = props.layer_list[index]
         if not item.has_mask:
-            return bpy.ops.bpsd.layer_mask('EXEC_DEFAULT', mode='REVEAL')
+            return bpy.ops.bpsd.layer_mask('EXEC_DEFAULT', True, mode='REVEAL')     # True: an undo step
         return bpy.ops.bpsd.select_layer('EXEC_DEFAULT', index=index, path=item.path, layer_id=item.layer_id,
                                          is_mask=not (props.active_is_mask and not props.stencil_is_target))
 
@@ -660,7 +669,7 @@ class BPSD_OT_toggle_effect(bpy.types.Operator):
     bl_idname = "bpsd.toggle_effect"
     bl_label = "Toggle Effect"
     bl_description = "Switch this effect on or off in the PSD"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     key: bpy.props.StringProperty() # type: ignore
     index: bpy.props.IntProperty() # type: ignore
@@ -678,7 +687,7 @@ class BPSD_OT_toggle_effects_visible(bpy.types.Operator):
     bl_idname = "bpsd.toggle_effects_visible"
     bl_label = "Show / Hide Layer Style"
     bl_description = "Show or hide the layer's whole style in the PSD, keeping each effect's own switch"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):

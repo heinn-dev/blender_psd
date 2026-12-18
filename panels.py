@@ -34,24 +34,31 @@ def get_icon(item):
 
 # --- the selected layer -----------------------------------------------------------------------------------------
 
-def _strip(layout):
-    """Joined icon buttons, drawn like the Reload / Close / Sync row."""
-    return layout.row(align=True)
+def _group(row):
+    """Buttons that belong together, joined like the Reload / Close / Sync row; groups sit a little apart."""
+    return row.row(align=True)
+
+
+def _dropdown(group, menu):
+    """A narrow dropdown arrow, joined to the button before it so the two read as one."""
+    sub = group.row(align=True)
+    sub.ui_units_x = 0.75
+    sub.menu(menu, text="", icon='DOWNARROW_HLT')
 
 
 def draw_layer_toolbar(layout, props, item):
     row = layout.row()
     row.prop(item, "name", text="", icon=get_icon(item))
-    strip = _strip(row)
-    sub = strip.row(align=True)
-    sub.enabled = item.layer_type in {'LAYER', 'SMART'} or (props.active_is_mask and item.has_mask)
-    sub.operator("bpsd.stencil_from_layer", text="", icon='SELECT_SET')
-    sub.menu("BPSD_MT_stencil_from_layer", text="", icon='DOWNARROW_HLT')
-    strip.operator("bpsd.set_clipping_mask", text="", icon='TRACKING_FORWARDS', depress=item.is_clipping_mask)
+    g = _group(row)
+    g.enabled = item.layer_type in {'LAYER', 'SMART'} or (props.active_is_mask and item.has_mask)
+    g.operator("bpsd.stencil_from_layer", text="", icon='SELECT_SET')
+    _dropdown(g, "BPSD_MT_stencil_from_layer")
+    _group(row).operator("bpsd.set_clipping_mask", text="", icon='TRACKING_FORWARDS', depress=item.is_clipping_mask)
     mask_on = props.active_is_mask and item.has_mask and not props.stencil_is_target
-    strip.operator("bpsd.mask_button", text="", icon='MOD_MASK', depress=mask_on)
-    strip.menu("BPSD_MT_layer_mask", text="", icon='DOWNARROW_HLT')
-    strip.menu("BPSD_MT_layer_style", text="", icon='SHADERFX')
+    g = _group(row)
+    g.operator("bpsd.mask_button", text="", icon='MOD_MASK', depress=mask_on)
+    _dropdown(g, "BPSD_MT_layer_mask")
+    _group(row).menu("BPSD_MT_layer_style", text="", icon='SHADERFX')
 
 
 def draw_layer_panel(layout, props, item):
@@ -298,21 +305,25 @@ def draw_layer_tools(col, props, item, visualized):
 def draw_layers_header(layout, props):
     """"Layers", the stack's toolbar, then the stencil button (kept apart: it is about painting, not the PSD)."""
     from . import paint_mask_ops
-    row = layout.row()
-    row.label(text="Layers")
-    strip = _strip(row)
-    strip.operator("bpsd.move_layer", text="", icon='TRIA_UP').direction = 'UP'
-    strip.operator("bpsd.move_layer", text="", icon='TRIA_DOWN').direction = 'DOWN'
-    strip.operator("bpsd.add_layer", text="", icon='ADD').kind = 'LAYER'
-    strip.menu("BPSD_MT_add_layer", text="", icon='DOWNARROW_HLT')
-    strip.operator("bpsd.delete_layer", text="", icon='TRASH')
-    strip.operator("bpsd.group_layer", text="", icon='NEWFOLDER')
-    strip.menu("BPSD_MT_move_to_group", text="", icon='FILE_PARENT')
+    # A split gives the label its own share: in one row the buttons squeezed it to "Lay..."
+    split = layout.split(factor=0.24)
+    split.label(text="Layers")
+    row = split.row()
+    g = _group(row)
+    g.operator("bpsd.move_layer", text="", icon='TRIA_UP').direction = 'UP'
+    g.operator("bpsd.move_layer", text="", icon='TRIA_DOWN').direction = 'DOWN'
+    g = _group(row)
+    g.operator("bpsd.add_layer", text="", icon='ADD').kind = 'LAYER'
+    _dropdown(g, "BPSD_MT_add_layer")
+    _group(row).operator("bpsd.delete_layer", text="", icon='TRASH')
+    g = _group(row)
+    g.operator("bpsd.group_layer", text="", icon='NEWFOLDER')
+    g.menu("BPSD_MT_move_to_group", text="", icon='FILE_PARENT')
     row.separator(factor=1.0)
     has_stencil = paint_mask_ops.stencil_image() is not None
-    stencil = _strip(row)
-    stencil.operator("bpsd.stencil_button", text="", icon='SELECT_SET', depress=has_stencil)
-    stencil.menu("BPSD_MT_new_stencil", text="", icon='DOWNARROW_HLT')
+    g = _group(row)
+    g.operator("bpsd.stencil_button", text="", icon='SELECT_SET', depress=has_stencil)
+    _dropdown(g, "BPSD_MT_new_stencil")
 
 
 class BPSD_PT_main_panel(bpy.types.Panel):
@@ -357,7 +368,7 @@ class BPSD_PT_main_panel(bpy.types.Panel):
         if not is_valid or len(props.layer_list) == 0:
             return
 
-        layout.separator(factor=0.5)
+        layout.separator(type='LINE')
         draw_layers_header(layout, props)
         paint_mask_ops.draw_stencil_bar(layout, context, props)
         rows = layer_ops.visible_row_count(props)
@@ -365,9 +376,10 @@ class BPSD_PT_main_panel(bpy.types.Panel):
                              rows=max(min(rows, 24), 3), maxrows=max(rows, 3), sort_lock=True)
 
         if 0 <= props.active_layer_index < len(props.layer_list):
+            layout.separator(type='LINE')
             draw_layer_panel(layout, props, props.layer_list[props.active_layer_index])
 
-        layout.separator(factor=0.5)
+        layout.separator(type='LINE')
         psd_name = os.path.basename(props.active_psd_path.replace("\\", "/"))
         row_hl = layout.box().row(align=True)
         row_hl.operator("bpsd.highlight_psd", text=f"{psd_name}", icon='IMAGE_DATA', emboss=False)
@@ -386,6 +398,26 @@ class BPSD_PT_main_panel(bpy.types.Panel):
         row.operator("bpsd.update_psd_nodes", icon='FILE_REFRESH', text="Update Nodes")
         row.prop(props, "use_closest_interpolation", text="", toggle=True,
                  icon='ALIASED' if props.use_closest_interpolation else 'ANTIALIASED')
+        from . import gpu_comp
+        if gpu_comp.is_gpu_tree(ng):
+            layout.label(text="GPU compositing", icon='MEMORY')
+        elif ng and gpu_comp.enabled():
+            reason = gpu_comp.unsupported(props)
+            if reason:
+                layout.label(text=f"Node tree: GPU compositing can't do {reason}", icon='INFO')
+        if ng and not gpu_comp.is_gpu_tree(ng):
+            limit = node_ops.texture_limit()
+            used = node_ops.texture_use(ng)
+            if limit is not None and used > limit:
+                col = layout.column(align=True)
+                col.alert = True
+                col.label(text=f"Preview: {used} textures, GPU max {limit}", icon='ERROR')
+                col.label(text="per material. It shows pink.", icon='BLANK1')
+            else:
+                shared = len(node_ops._plan_of(ng))
+                if shared:
+                    # Past the GPU's texture limit (node_ops ATLAS_KEY)
+                    layout.label(text=f"{shared} layers in UDIM atlases", icon='UV')
 
         row = layout.row(align=True)
         row.alert = props.ps_is_dirty or props.ps_disk_conflict

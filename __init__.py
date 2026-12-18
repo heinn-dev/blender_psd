@@ -15,6 +15,12 @@ import json
 import bpy
 from bpy.app.handlers import persistent # type: ignore
 
+# photoshopapi keeps channels blosc2-compressed, and blosc2 starts a pool of one thread per core for every
+# channel it touches. Inside Blender that made reading and writing a PSD 2-15x slower than with one thread
+# (detail_wood.psd: read 125 -> 8 ms, write 86 -> 14 ms). blosc2 reads this once, when photoshopapi loads,
+# so it has to be set before the first import below.
+os.environ.setdefault("BLOSC_NTHREADS", "1")
+
 from . import psd_engine
 from . import layer_effects
 from . import fx_preview
@@ -28,9 +34,12 @@ from . import channel_ops
 from . import bake_ops
 from . import paint_mask_ops
 from . import gradient_editor
+from . import stack_undo
+from . import atlas
 from . import sync_prefs
 from . import layer_ops
 from . import gradient_ramp
+from . import gpu_comp
 
 # Dynamic EnumProperty callbacks must keep the strings they return alive:
 # Blender holds raw pointers into them after the call, and once Python frees a
@@ -379,6 +388,10 @@ class BPSD_SceneProperties(bpy.types.PropertyGroup):
     ) # type: ignore
     # The stencil mask (stencil_ops) is what painting draws on, instead of the selected layer
     stencil_is_target: bpy.props.BoolProperty(default=False) # type: ignore
+    # Texture paint mode (Material / Single Image) from before the stencil became the paint target
+    stencil_paint_mode: bpy.props.StringProperty() # type: ignore
+    # Which state of the PSD the layer list shows, for Ctrl+Z of layer stack edits (stack_undo)
+    psd_revision: bpy.props.IntProperty(default=0, options={'HIDDEN'}) # type: ignore
     # Brush colours from before a mask or the stencil became the paint target (stencil_ops.target_changed)
     saved_colors_valid: bpy.props.BoolProperty(default=False) # type: ignore
     saved_color: bpy.props.FloatVectorProperty(size=3, subtype='COLOR_GAMMA') # type: ignore
@@ -533,6 +546,14 @@ class BPSDPreferences(bpy.types.AddonPreferences):
         description="Save changes to the PSD when the .blend file is saved (Ctrl+S)",
         default=True
     ) # type: ignore
+    gpu_composite: bpy.props.BoolProperty(
+        name="GPU Compositing",
+        description="Composite the layer stack on the GPU into one image instead of building it as a shader node "
+                    "tree: layer edits, visibility, opacity, blend modes and adjustments never recompile the "
+                    "material, and there is no texture limit. Files with per-layer UV maps keep the node tree",
+        default=True,
+        update=sync_prefs.gpu_composite_changed
+    ) # type: ignore
 
     def draw(self, context):
         layout = self.layout
@@ -566,6 +587,12 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
         return result
 
     def execute(self, context):
+        try:
+            return self._connect(context)
+        finally:
+            psd_engine.release_open()
+
+    def _connect(self, context):
         props = context.scene.bpsd_props
 
         if props.active_psd_image != 'NONE':
@@ -575,8 +602,10 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
                 props.active_psd_path = os.path.normpath(abs_path)
 
         path = props.active_psd_path
+        previous_signature = props.structure_signature
 
-        tree_data,w,h = psd_engine.read_file(path)
+        # keep_open: the pixel reads below (reload_all, Make Nodes) use this read instead of reading the file again
+        tree_data,w,h = psd_engine.read_file(path, keep_open=True)
         if not tree_data:
             self.report({'ERROR'}, "Could not read PSD.")
             return {'CANCELLED'}
@@ -656,6 +685,7 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
 
         if os.path.exists(props.active_psd_path):
             props.last_known_mtime_str = str(os.path.getmtime(props.active_psd_path))
+            stack_undo.read(props.active_psd_path, previous_signature != props.structure_signature)
 
         if props.active_psd_image != 'NONE':
             main_img = bpy.data.images.get(props.active_psd_image)
@@ -670,7 +700,8 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
 
             if stale or stored_sig != props.structure_signature:
                 print("BPSD: Structure changed, regenerating nodes...")
-                bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT', wire_material=False)
+                bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT', wire_material=False,
+                                              only_missing=not self.reload_pixels)
             else:
                 print("BPSD: Structure match, updating node values...")
                 bpy.ops.bpsd.update_psd_nodes('EXEC_DEFAULT')
@@ -772,8 +803,9 @@ class BPSD_OT_toggle_output_mode(bpy.types.Operator):
                 if node.get("bpsd_output_toggle"):
                     current = node.inputs['Factor'].default_value
                     node.inputs['Factor'].default_value = 0.0 if current > 0.5 else 1.0
-                    mode = "PSD Preview" if node.inputs['Factor'].default_value > 0.5 else "Composited"
-                    self.report({'INFO'}, f"Output: {mode}")
+                    on = node.inputs['Factor'].default_value > 0.5
+                    node_ops.sync_psd_preview(ng, props, on)
+                    self.report({'INFO'}, f"Output: {'PSD Preview' if on else 'Composited'}")
                     break
         else:
              self.report({'WARNING'}, "Node Group not found.")
@@ -1018,6 +1050,11 @@ def bpsd_load_post_handler(dummy):
             props.psd_height = 0
             props.last_known_mtime_str = "0.0"
             props.structure_signature = ""
+    stack_undo.reset()
+    ui_ops.subscribe_mode_change()
+    # The atlases' tile files (temp folder) may be gone or hold another file's layers
+    atlas.forget_disk()
+    atlas.sync_all()
 
 # Selecting a layer isn't an undo step (it would sit between every stroke), so an undo that restores the scene
 # from an older step used to bring back that step's selected layer and paint target. Undo / redo keep the
@@ -1046,6 +1083,14 @@ def bpsd_undo_pre_handler(scene, *args):
 
 @persistent
 def bpsd_undo_post_handler(scene, *args):
+    try:
+        stack_undo.sync(scene)
+    except Exception as e:
+        print(f"BPSD: Could not bring the PSD back with the undo: {e}")
+    try:
+        atlas.sync_all()
+    except Exception as e:
+        print(f"BPSD: Could not bring the atlases back with the undo: {e}")
     fx_preview.request_refresh()
     want = _undo_selection
     try:
@@ -1098,16 +1143,20 @@ def register():
     bpy.app.timers.register(ps_status_check, persistent=True)
     fx_preview.register()
     gradient_ramp.register()
+    stack_undo.register()
+    gpu_comp.register()
     bpy.app.handlers.load_post.append(bpsd_load_post_handler)
     bpy.app.handlers.save_pre.append(bpsd_save_pre_handler)
     bpy.app.handlers.undo_pre.append(bpsd_undo_pre_handler)
     bpy.app.handlers.redo_pre.append(bpsd_undo_pre_handler)
     bpy.app.handlers.undo_post.append(bpsd_undo_post_handler)
     bpy.app.handlers.redo_post.append(bpsd_undo_post_handler)
+    ui_ops.subscribe_mode_change()
 
 def unregister():
     global _status_probe
 
+    ui_ops.unsubscribe_mode_change()
     if bpsd_load_post_handler in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(bpsd_load_post_handler)
     if bpsd_save_pre_handler in bpy.app.handlers.save_pre:
@@ -1118,7 +1167,9 @@ def unregister():
                          (bpy.app.handlers.redo_post, bpsd_undo_post_handler)):
         if fn in handlers:
             handlers.remove(fn)
-        
+    stack_undo.unregister()
+    gpu_comp.unregister()
+
     del bpy.types.Scene.bpsd_props
 
     gradient_editor.shutdown()

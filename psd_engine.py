@@ -1,6 +1,10 @@
+import copy
 import os
 import shutil
+import struct
 import zlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import photoshopapi as psapi
 
@@ -10,6 +14,10 @@ from . import layer_effects
 # Returned in place of pixels when a layer's source data still matches the
 # digest the caller already has, so it can skip the upload and the repack.
 UNCHANGED = object()
+
+# Set by stack_undo: called with the PSD path before a write over the live file (in place) and after any write
+before_overwrite = None
+after_write = None
 
 def _layer_classes(base):
     """The 8/16/32-bit classes of an adjustment photoshopapi decodes. Older
@@ -289,85 +297,163 @@ def _mask_is_blank(layer):
         return False
 
 
-def read_file(path):
+# What Blender knows about a file it has just written with _edit, so reconnecting after a layer stack edit needn't
+# read it back: normcase(path) -> {"stat": (mtime_ns, size), "tree": read_file's result, "empty": {(layer_id, is_mask)}
+# of layers made empty since}. Good only while the file on disk is still that one.
+_written = {}
+_new_empty = set()          # filled by an edit's change(), collected by _edit
+EMPTY_DIGEST = "empty"
+
+
+def _stat_key(path):
     try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def _written_entry(path):
+    entry = _written.get(os.path.normcase(os.path.abspath(path)))
+    if entry is not None and entry["stat"] == _stat_key(path):
+        return entry
+    return None
+
+
+# A file connect_psd read, for its pixel reads to use instead of reading it again: (path key, stat, LayeredFile).
+# Kept only while connect_psd runs (release_open).
+_open = None
+
+
+def release_open():
+    global _open
+    _open = None
+
+
+def _opened(path):
+    """The file connect_psd already read, if it is still the one on disk; else read it."""
+    if _open is not None and _open[0] == os.path.normcase(os.path.abspath(path)) and _open[1] == _stat_key(path):
+        return _open[2]
+    return psapi.LayeredFile.read(path)
+
+
+def read_file(path, keep_open=False):
+    """keep_open: hold on to the file for read_all_layers until release_open().
+
+    The result is kept like an edit's (_written), so the same file isn't parsed twice and the next edit can reuse
+    its layers' effects."""
+    global _open
+    entry = _written_entry(path)
+    if entry is not None:
+        return copy.deepcopy(entry["tree"])
+    try:
+        stat = _stat_key(path)
         layered_file = psapi.LayeredFile.read(path)
-
-        def parse_layer_structure(layer, current_index_path="", child_index=0, parent_visible=True):
-            layer_name = layer.name
-            index_path = f"{current_index_path}/{child_index}" if current_index_path else str(child_index)
-
-            is_group = False
-            adjustment_type, adjustment_data = "", None
-            gradient_curve = None
-
-            match layer:
-                case psapi.GroupLayer_8bit():
-                    layer_type = "GROUP"
-                    is_group = True
-                case psapi.AdjustmentLayer_8bit():
-                    layer_type = "ADJUSTMENT"
-                    adjustment_type, adjustment_data = _adjustment_info(layer)
-                    if isinstance(layer, _GRADIENT_MAP_LAYERS):
-                        gradient_curve = _gradient_curve(layer)
-                case psapi.SmartObjectLayer_8bit():
-                    layer_type = "SMART"
-                case psapi.Layer_8bit():
-                    layer_type = "LAYER"
-                case _:
-                    layer_type = "UNKNOWN"
-
-            has_mask = layer.has_mask()
-
-            if layer_name == "":
-                layer_type = "UNKNOWN"
-                layer_name = "UNKNOWN"
-
-            node = {
-                "name": layer_name,
-                "path": index_path,
-                "layer_type": layer_type,
-                "has_mask": has_mask,
-                "mask_disabled": bool(has_mask and getattr(layer, 'mask_disabled', False)),
-                "mask_blank": bool(has_mask and _mask_is_blank(layer)),
-                "is_clipping_mask": layer.clipping_mask,
-                "is_visible": layer.is_visible,
-                "hidden_by_parent": not parent_visible,
-                "layer_id" : layer.layer_id,
-                "blend_mode": str(layer.blend_mode).replace("BlendMode.", "").strip(),
-                "opacity": layer.opacity,
-                # Fill: the layer's own pixels only, effects excluded
-                "fill_opacity": float(getattr(layer, 'fill', 1.0)),
-                "effects": layer_effects.read(layer),
-                "adjustment_type": adjustment_type,
-                "adjustment_data": adjustment_data,
-                "gradient_curve": gradient_curve,
-                # Photoshop's open / closed state of a group in the Layers panel
-                "is_collapsed": bool(is_group and getattr(layer, "is_collapsed", False)),
-                "children": []
-            }
-
-            # if layer_type == "LAYER":
-                # print(f"Layer {layer_name} has compression {str(layer.compression)}")
-
-            if is_group:
-                is_effectively_visible = parent_visible and layer.is_visible
-
-                for i, child in enumerate(layer.layers):
-                    node["children"].append(parse_layer_structure(child, index_path, i, is_effectively_visible))
-
-            return node
-
-        structure = []
-
-        for i, layer in enumerate(layered_file.layers):
-            structure.append(parse_layer_structure(layer, "", i, True))
-
-        return structure, layered_file.width, layered_file.height
-
+        same = stat is not None and stat == _stat_key(path)
+        if keep_open and same:
+            _open = (os.path.normcase(os.path.abspath(path)), stat, layered_file)
+        tree = _structure(layered_file)
+        if same:
+            _written[os.path.normcase(os.path.abspath(path))] = {"stat": stat, "tree": copy.deepcopy(tree),
+                                                                  "empty": set()}
+        return tree
     except Exception as e:
         print(f"BPSD Engine Error (Read Structure): {e}")
         return [], 0, 0
+
+
+def _walk(tree):
+    for node in tree:
+        yield node
+        yield from _walk(node["children"])
+
+
+def _structure(layered_file, reuse=None):
+    """read_file's result for an open file: ([layer tree], width, height).
+
+    reuse: {layer ID: node} of a tree parsed before, whose effects and adjustment settings are taken as they are for
+    the same layers: photoshopapi serialises a layer's effects anew for every look (~0.4 ms a layer), and a layer
+    stack edit changes neither."""
+    def parse_layer_structure(layer, current_index_path="", child_index=0, parent_visible=True):
+        layer_name = layer.name
+        index_path = f"{current_index_path}/{child_index}" if current_index_path else str(child_index)
+
+        is_group = False
+        adjustment_type, adjustment_data = "", None
+        gradient_curve = None
+
+        match layer:
+            case psapi.GroupLayer_8bit():
+                layer_type = "GROUP"
+                is_group = True
+            case psapi.AdjustmentLayer_8bit():
+                layer_type = "ADJUSTMENT"
+            case psapi.SmartObjectLayer_8bit():
+                layer_type = "SMART"
+            case psapi.Layer_8bit():
+                layer_type = "LAYER"
+            case _:
+                layer_type = "UNKNOWN"
+
+        prior = reuse.get(layer.layer_id) if reuse and layer.layer_id > 0 else None
+        if prior is not None and prior["layer_type"] == layer_type:
+            effects = copy.deepcopy(prior["effects"])
+            adjustment_type, adjustment_data = prior["adjustment_type"], prior["adjustment_data"]
+            gradient_curve = copy.deepcopy(prior["gradient_curve"])
+        else:
+            effects = layer_effects.read(layer)
+            if layer_type == "ADJUSTMENT":
+                adjustment_type, adjustment_data = _adjustment_info(layer)
+                if isinstance(layer, _GRADIENT_MAP_LAYERS):
+                    gradient_curve = _gradient_curve(layer)
+
+        has_mask = layer.has_mask()
+
+        if layer_name == "":
+            layer_type = "UNKNOWN"
+            layer_name = "UNKNOWN"
+
+        node = {
+            "name": layer_name,
+            "path": index_path,
+            "layer_type": layer_type,
+            "has_mask": has_mask,
+            "mask_disabled": bool(has_mask and getattr(layer, 'mask_disabled', False)),
+            "mask_blank": bool(has_mask and _mask_is_blank(layer)),
+            "is_clipping_mask": layer.clipping_mask,
+            "is_visible": layer.is_visible,
+            "hidden_by_parent": not parent_visible,
+            "layer_id" : layer.layer_id,
+            "blend_mode": str(layer.blend_mode).replace("BlendMode.", "").strip(),
+            "opacity": layer.opacity,
+            # Fill: the layer's own pixels only, effects excluded
+            "fill_opacity": float(getattr(layer, 'fill', 1.0)),
+            "effects": effects,
+            "adjustment_type": adjustment_type,
+            "adjustment_data": adjustment_data,
+            "gradient_curve": gradient_curve,
+            # Photoshop's open / closed state of a group in the Layers panel
+            "is_collapsed": bool(is_group and getattr(layer, "is_collapsed", False)),
+            "children": []
+        }
+
+        # if layer_type == "LAYER":
+            # print(f"Layer {layer_name} has compression {str(layer.compression)}")
+
+        if is_group:
+            is_effectively_visible = parent_visible and layer.is_visible
+
+            for i, child in enumerate(layer.layers):
+                node["children"].append(parse_layer_structure(child, index_path, i, is_effectively_visible))
+
+        return node
+
+    structure = []
+
+    for i, layer in enumerate(layered_file.layers):
+        structure.append(parse_layer_structure(layer, "", i, True))
+
+    return structure, layered_file.width, layered_file.height
 
 
 def get_layer_by_index_path(layered_file, index_path):
@@ -466,12 +552,62 @@ def _to_blender_pixels(channels, target_w, target_h):
             np.divide(ch[::-1], 255.0, out=out[:, :, i], dtype=np.float32)
     return out.reshape(-1)
 
-def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mask, layer_id=0, known_digest=None):
+class PNG:
+    """A layer as the bytes of an 8-bit RGBA PNG file, for a new image to pack as it is (see read_all_layers)."""
+    __slots__ = ("data",)
+
+    def __init__(self, data):
+        self.data = data
+
+
+class _Canvas:
+    """A layer's four (H, W) uint8 canvases, top row first; None for a channel means opaque."""
+    __slots__ = ("channels",)
+
+    def __init__(self, channels):
+        self.channels = channels
+
+
+PNG_LEVEL = 3       # zlib level: 6 made the noisiest layers 4x slower for 10% less
+
+
+def _png_bytes(channels, w, h):
+    """PNG file bytes of four (H, W) uint8 canvases (None: 255), every row Sub-filtered.
+
+    Packing an image makes Blender encode it, one at a time: ~100-200 ms per 2048 px layer, most of a first load.
+    zlib lets go of the GIL, so read_all_layers encodes these on several threads."""
+    rgba = np.empty((h, w, 4), np.uint8)
+    for i, ch in enumerate(channels):
+        if ch is None:
+            rgba[:, :, i] = 255
+        else:
+            rgba[:, :, i] = ch
+    row = rgba.reshape(h, w * 4)
+    raw = np.empty((h, w * 4 + 1), np.uint8)
+    raw[:, 0] = 1                                           # Sub: each byte minus the pixel's to its left
+    raw[:, 1:5] = row[:, :4]
+    np.subtract(row[:, 4:], row[:, :-4], out=raw[:, 5:])    # uint8 wraps around, as the filter wants
+
+    def chunk(tag, body):
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, PNG_LEVEL)) + chunk(b"IEND", b""))
+
+
+def _result(channels, target_w, target_h, as_png):
+    if as_png and all(ch is None or ch.dtype == np.uint8 for ch in channels):
+        return _Canvas(channels)
+    return _to_blender_pixels(channels, target_w, target_h)
+
+
+def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mask, layer_id=0, known_digest=None,
+                         as_png=False):
     """Returns (pixels, digest).
 
     pixels is None when the layer is missing, and UNCHANGED when its source
     data still matches known_digest - checking costs a CRC over data already
     in memory, far less than rebuilding, uploading and repacking the image.
+    as_png: a _Canvas instead of Blender's float pixels, when the layer is 8-bit.
     """
     layer = get_layer(layered_file, layer_id, layer_path)
     if not layer: return None, None
@@ -505,7 +641,7 @@ def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mas
 
             paste_to_canvas(canvas, mask_arr, target_w, target_h, mask_left, mask_top)
 
-        return _to_blender_pixels([canvas, canvas, canvas, None], target_w, target_h), digest
+        return _result([canvas, canvas, canvas, None], target_w, target_h, as_png), digest
 
     # --- COLOR PATH ---
     else:
@@ -525,6 +661,9 @@ def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mas
             digest = _source_digest(f"empty|{target_w}x{target_h}", [])
             if digest == known_digest:
                 return UNCHANGED, digest
+            if as_png:
+                zero = np.zeros((target_h, target_w), np.uint8)
+                return _Canvas([zero, zero, zero, zero]), digest
             return np.zeros(target_w * target_h * 4, dtype=np.float32), digest
 
         keys = sorted(planar_data.keys())
@@ -561,7 +700,7 @@ def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mas
             opaque_block = np.full((l_h, l_w), fill_val, dtype=dtype)
             paste_to_canvas(c_a, opaque_block, target_w, target_h, layer_left, layer_top)
 
-        return _to_blender_pixels([c_r, c_g, c_b, c_a], target_w, target_h), digest
+        return _result([c_r, c_g, c_b, c_a], target_w, target_h, as_png), digest
 
 
 def read_layer(psd_path, layer_path, target_w, target_h, fetch_mask=False, layer_id=0):
@@ -583,24 +722,73 @@ def read_all_layers(psd_path, requests):
     4096^2 layer at once. pixels is UNCHANGED when the request's known_digest
     still matches. A layer that fails to read is skipped rather than failing
     the whole batch.
+
+    A request with 'png' set gets a PNG instead of float pixels when the layer is 8-bit: for a new image, which
+    packs it as it is. Those are encoded on a few threads while the next layers are read.
     """
+    # Layers Blender made empty and hasn't saved pixels to since need no reading
+    entry = _written_entry(psd_path)
+    empty = entry["empty"] if entry else set()
+    rest = []
+    for req in requests:
+        if (req.get('layer_id', 0), bool(req['is_mask'])) in empty and not req['is_mask']:
+            w, h = int(req['width']), int(req['height'])
+            if req.get('known_digest') == EMPTY_DIGEST:
+                yield req, UNCHANGED, EMPTY_DIGEST
+            elif req.get('png'):
+                zero = np.zeros((h, w), np.uint8)
+                yield req, PNG(_png_bytes([zero, zero, zero, zero], w, h)), EMPTY_DIGEST
+            else:
+                yield req, np.zeros(w * h * 4, np.float32), EMPTY_DIGEST
+        else:
+            rest.append(req)
+    if not rest:
+        return
+
     try:
-        layered_file = psapi.LayeredFile.read(psd_path)
+        layered_file = _opened(psd_path)
     except Exception as e:
         print(f"BPSD Batch Read Error: {e}")
         return
 
-    for req in requests:
-        try:
-            pixels, digest = _read_layer_internal(
-                layered_file, req['layer_path'], req['width'], req['height'],
-                req['is_mask'], req.get('layer_id', 0), req.get('known_digest'))
-        except Exception as e:
-            print(f"BPSD Read Error ({req['layer_path']}): {e}")
-            continue
+    workers = min(16, os.cpu_count() or 4)
+    pool = ThreadPoolExecutor(max_workers=workers) if any(r.get('png') for r in rest) else None
+    pending = deque()           # (request, future, digest), at most 2 per thread: each holds a canvas
 
-        if pixels is not None:
-            yield req, pixels, digest
+    def finished(entry):
+        req, future, digest = entry
+        try:
+            return req, PNG(future.result()), digest
+        except Exception as e:
+            print(f"BPSD PNG Error ({req['layer_path']}): {e}")
+            return None
+
+    try:
+        for req in rest:
+            try:
+                pixels, digest = _read_layer_internal(
+                    layered_file, req['layer_path'], req['width'], req['height'],
+                    req['is_mask'], req.get('layer_id', 0), req.get('known_digest'), as_png=bool(req.get('png')))
+            except Exception as e:
+                print(f"BPSD Read Error ({req['layer_path']}): {e}")
+                continue
+
+            if isinstance(pixels, _Canvas):
+                pending.append((req, pool.submit(_png_bytes, pixels.channels, int(req['width']), int(req['height'])),
+                                digest))
+                while len(pending) > 2 * workers:
+                    done = finished(pending.popleft())
+                    if done:
+                        yield done
+            elif pixels is not None:
+                yield req, pixels, digest
+        while pending:
+            done = finished(pending.popleft())
+            if done:
+                yield done
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
 
 
 # --- WRITE LOGIC ---
@@ -785,7 +973,11 @@ def _write_psd(layered_file, psd_path):
             # without delete sharing. Copying over it is the old in-place
             # write; write() itself cannot be retried, it invalidates the file.
             print(f"BPSD: could not swap in {tmp} ({e}); copying over instead")
+            if before_overwrite is not None:
+                before_overwrite(psd_path)
             shutil.copyfile(tmp, psd_path)
+        if after_write is not None:
+            after_write(psd_path)
     finally:
         try:
             if os.path.exists(tmp):
@@ -1001,12 +1193,32 @@ def _siblings(layered_file, parent):
     return list(parent.layers) if parent is not None else list(layered_file.layers)
 
 
-def _edit(psd_path, change):
-    """Read the PSD, run change(layered_file) and write the file if it returns a result other than None."""
+def _edit(psd_path, change, reuse=True):
+    """Read the PSD, run change(layered_file) and write the file if it returns a result other than None.
+
+    Keeps the written file's layer tree (see _written), parsed before writing: write() leaves the file unusable.
+    reuse: the layers' effects and adjustment settings are as the last parse found them (False for an edit of
+    those)."""
+    previous = _written_entry(psd_path)
     layered_file = psapi.LayeredFile.read(psd_path)
+    _new_empty.clear()
     result = change(layered_file)
     if result is not None:
+        try:
+            known = {n["layer_id"]: n for n in _walk(previous["tree"][0])} if previous and reuse else None
+            tree = _structure(layered_file, known)
+        except Exception as e:
+            print(f"BPSD: could not keep the layer tree, it is read back instead: {e}")
+            tree = None
+        empty = (previous["empty"] if previous else set()) | _new_empty
         _write_psd(layered_file, psd_path)
+        key = os.path.normcase(os.path.abspath(psd_path))
+        stat = _stat_key(psd_path)
+        if tree is not None and stat is not None:
+            _written[key] = {"stat": stat, "tree": tree, "empty": empty}
+        else:
+            _written.pop(key, None)
+    _new_empty.clear()
     return result
 
 
@@ -1070,6 +1282,8 @@ def add_layer(psd_path, kind="LAYER", name="Layer 1", above_layer_id=0, above_la
         above = _place_new(layered_file, layer, above_layer_id, above_layer_path, into_group)
         if kind != "GROUP" and above is not None and above.clipping_mask:
             layer.clipping_mask = True
+        if kind != "GROUP":
+            _new_empty.add((layer.layer_id, False))     # loads as a blank image, without reading the file
         return layer.layer_id
     return _edit(psd_path, change)
 
@@ -1163,7 +1377,7 @@ def set_effect_enabled(psd_path, layer_id, layer_path, key, index, enabled):
         if not any(done):
             raise LookupError(f"'{layer.name}' has no effect '{key}'")
         return True
-    return _edit(psd_path, change)
+    return _edit(psd_path, change, reuse=False)
 
 
 def set_effects_visible(psd_path, layer_id, layer_path, visible):
@@ -1175,4 +1389,4 @@ def set_effects_visible(psd_path, layer_id, layer_path, visible):
         if not layer.set_effects_visible(bool(visible)):
             raise LookupError(f"'{layer.name}' has no layer style")
         return True
-    return _edit(psd_path, change)
+    return _edit(psd_path, change, reuse=False)
