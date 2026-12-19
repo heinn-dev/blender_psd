@@ -234,7 +234,12 @@ def draw_gradient_fill(col, props, item):
     if gradient is None:
         col.label(text="Gradient can only be edited in Photoshop", icon='INFO')
         return
-    gradient_ramp.draw(col, props, item, gradient)
+    sub = col.column(align=True)
+    sub.label(text="Color")
+    gradient_ramp.draw(sub, props, item, gradient, 'COLOR')
+    sub = col.column(align=True)
+    sub.label(text="Opacity")
+    gradient_ramp.draw(sub, props, item, gradient, 'OPACITY')
     row = col.row(align=True)
     row.prop(item, "gradient_fill_type", text="")
     row.prop(item, "gradient_method", text="")
@@ -504,7 +509,7 @@ def draw_layers_header(layout, props):
 
 
 class BPSD_PT_main_panel(bpy.types.Panel):
-    bl_label = "Photoshop Sync"
+    bl_label = "Blender PSD"
     bl_idname = "BPSD_PT_main_panel"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -576,9 +581,8 @@ class BPSD_PT_main_panel(bpy.types.Panel):
         row.prop(props, "use_closest_interpolation", text="", toggle=True,
                  icon='ALIASED' if props.use_closest_interpolation else 'ANTIALIASED')
         from . import gpu_comp
-        if gpu_comp.is_gpu_tree(ng):
-            layout.label(text="GPU compositing", icon='MEMORY')
-        elif ng and gpu_comp.enabled():
+        # GPU compositing is the default, so only the node-tree fallback gets a line
+        if ng and not gpu_comp.is_gpu_tree(ng) and gpu_comp.enabled():
             reason = gpu_comp.unsupported(props)
             if reason:
                 layout.label(text=f"Node tree: GPU compositing can't do {reason}", icon='INFO')
