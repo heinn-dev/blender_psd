@@ -59,8 +59,8 @@ WINDOW_TAG = "bpsd_fx_window"        # on window nodes: "<layer key>:<part>"
 ASSIGN_KEY = "bpsd_bevel_assign"
 # Layer kinds with effects the preview draws: pixel layers from their own pixels, groups from their merged result
 # Adjustment layers' effects follow their mask (none without one), as in Photoshop
-FX_LAYER_TYPES = {'LAYER', 'SMART', 'GROUP', 'ADJUSTMENT'}
-PIXEL_TYPES = {'LAYER', 'SMART'}
+FX_LAYER_TYPES = {'LAYER', 'SMART', 'TEXT', 'SHAPE', 'GROUP', 'ADJUSTMENT'}
+PIXEL_TYPES = {'LAYER', 'SMART', 'TEXT', 'SHAPE'}
 OUTSIDE_STYLES = {"outer_bevel", "emboss", "pillow_emboss"}
 CHANNELS = "RGBA"
 PAIRS = ("RG", "BA")

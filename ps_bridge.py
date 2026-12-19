@@ -178,6 +178,14 @@ def _layer_spec(update):
     if update.get("effects"):
         spec["effects"] = update["effects"]
 
+    # Invert ... Gradient Fill settings ((kind, settings), adjust_math's format), set through Photoshop's actions
+    if update.get("adjustment"):
+        kind, settings = update["adjustment"]
+        spec["adjustment"] = {"kind": kind, "s": settings}
+
+    if update.get("lock_transparency") is not None:
+        spec["lock_transparency"] = bool(update["lock_transparency"])
+
     return spec, needs_image
 
 

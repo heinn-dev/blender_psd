@@ -6,6 +6,7 @@ import json
 import numpy as np
 import photoshopapi as psapi
 from . import psd_engine
+from . import adjust_math
 from . import ps_bridge
 from . import sync_prefs
 import subprocess
@@ -681,6 +682,14 @@ class BPSD_OT_select_layer(bpy.types.Operator):
         item = props.layer_list[self.index] if self.index < len(props.layer_list) else None
         if item and item.layer_type == 'SMART' and not self.is_mask:
             self.report({'WARNING'}, "Smart Object layers cannot be saved back to the PSD")
+        elif item and item.layer_type in psd_engine.STORED_PIXEL_TYPES and not self.is_mask:
+            what = "Text" if item.layer_type == 'TEXT' else "Shape"
+            if item.stored_pixels:
+                self.report({'WARNING'}, f"{what} layers are read only: shown as Photoshop last drew them, "
+                                         "edit them in Photoshop")
+            else:
+                self.report({'WARNING'}, f"This {what.lower()} layer has no pixels in the PSD: drawn transparent "
+                                         "until Photoshop saves it")
 
         existing_img = None
         if item and getattr(item, "temp_channel_active", False) and not self.is_mask:
@@ -714,6 +723,8 @@ class BPSD_OT_select_layer(bpy.types.Operator):
                     focus_image_editor(context, mask_img)
 
         paint_mask_ops.update_brush_colors(context)
+        from . import layer_ops
+        layer_ops.sync_alpha_lock(context)
         return {'FINISHED'}
 
 # make it so reloading something other than a normal layer just changes properties or whatever
@@ -884,12 +895,14 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
             item.is_bpsd_dirty = False
             item.is_adjustment_dirty = False
             item.is_visibility_dirty = False
+            item.is_lock_dirty = False
             item.psd_is_visible = item.is_visible
             item.effect_edits = ""
         elif (item.layer_id, item.path) in prop_keys:
             item.is_property_dirty = False
             item.is_adjustment_dirty = False
             item.is_visibility_dirty = False
+            item.is_lock_dirty = False
             item.psd_is_visible = item.is_visible
             item.effect_edits = ""
 
@@ -933,6 +946,21 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
     def pending_effects(item):
         return item.get_effect_edits() if item is not None else None
 
+    def pending_block(item):
+        """(kind, settings) of an Invert ... Gradient Fill layer edited in Blender (adjust_math's format)."""
+        if item is None or not item.is_adjustment_dirty or item.adjustment_type not in adjust_math.BLOCK_KEYS \
+                or not item.adjustment_data:
+            return None
+        try:
+            settings = json.loads(item.adjustment_data)
+        except ValueError:
+            return None
+        settings.pop("layer_bounds", None)          # read from the file, not a setting
+        return (item.adjustment_type, settings)
+
+    def pending_lock(item):
+        return item.lock_transparency if item is not None and item.is_lock_dirty else None
+
     def pending_curve(item):
         # The editor's curve goes into the layer's XMP along with the gradient it was fitted to
         if item is None or not item.is_adjustment_dirty or item.adjustment_type != 'gradient_map' \
@@ -964,8 +992,8 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                     item = it
                     break
 
-        if item and item.layer_type == 'SMART' and not is_mask:
-            print(f"Skipping save for Smart Object content: {item.name}")
+        if item and item.layer_type in ('SMART', *psd_engine.STORED_PIXEL_TYPES) and not is_mask:
+            print(f"Skipping save for read-only content: {item.name}")
             continue
         
         # Only send blend mode / opacity when Blender actually changed them.
@@ -1000,6 +1028,8 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
             'hue_saturation': pending_settings(item, 'hue_saturation'),
             'curves': pending_settings(item, 'curves'),
             'effects': pending_effects(item),
+            'adjustment': pending_block(item),
+            'lock_transparency': pending_lock(item),
         })
         valid_images.append(img)
     
@@ -1031,6 +1061,8 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
                 'hue_saturation': pending_settings(item, 'hue_saturation'),
                 'curves': pending_settings(item, 'curves'),
                 'effects': pending_effects(item),
+                'adjustment': pending_block(item),
+                'lock_transparency': pending_lock(item),
             })
             valid_prop_items.append(item)
 
@@ -1452,6 +1484,67 @@ class BPSD_OT_add_hue_saturation(_AddAdjustmentLayer, bpy.types.Operator):
     def execute(self, context):
         return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_hue_saturation(
             path, None, self.layer_name, above_id, above_path))
+
+
+_BLOCK_KINDS = ('invert', 'threshold', 'brightness_contrast', 'exposure', 'color_balance', 'black_and_white',
+                'solid_color', 'gradient_fill')
+
+
+def _brush_colors(context):
+    """The foreground and background colours (sRGB) the brush paints colour layers with, as Photoshop's new fill
+    layers take them: the ones from before a mask was painted, if one is."""
+    props = context.scene.bpsd_props
+    if props.saved_colors_valid:
+        return list(props.saved_color), list(props.saved_secondary_color)
+    try:
+        from .paint_mask_ops import _color_owner
+        owner = _color_owner(context)
+        if owner is not None:
+            return list(owner.color), list(owner.secondary_color)
+    except Exception:
+        pass
+    return [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]
+
+
+class BPSD_OT_add_block_adjustment(_AddAdjustmentLayer, bpy.types.Operator):
+    bl_idname = "bpsd.add_block_adjustment"
+    bl_label = "Add Adjustment Layer"
+    bl_description = "Add an adjustment or fill layer to the PSD above the active layer (at the top if none is active)"
+
+    kind: bpy.props.EnumProperty(
+        name="Kind", items=[(k, psd_engine.BLOCK_ADJUSTMENT_NAMES[k], "") for k in _BLOCK_KINDS]) # type: ignore
+    layer_name: bpy.props.StringProperty(name="Name", default="", options={'SKIP_SAVE'}) # type: ignore
+    # Optional settings in adjust_math's format, Photoshop's defaults if empty
+    settings_json: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'}) # type: ignore
+
+    @classmethod
+    def description(cls, context, properties):
+        name = psd_engine.BLOCK_ADJUSTMENT_NAMES.get(properties.kind, "adjustment")
+        if properties.kind == 'solid_color':
+            return "Add a layer filled with the brush color above the active layer"
+        if properties.kind == 'gradient_fill':
+            return "Add a gradient fill layer, from the brush color to its secondary color, above the active layer"
+        return f"Add a {name} adjustment layer above the active layer"
+
+    def execute(self, context):
+        try:
+            settings = json.loads(self.settings_json) if self.settings_json else None
+        except ValueError as e:
+            self.report({'ERROR'}, f"Invalid settings JSON: {e}")
+            return {'CANCELLED'}
+        if settings is None:
+            settings = adjust_math.defaults(self.kind)
+            fg, bg = _brush_colors(context)
+            if self.kind == 'solid_color':
+                settings["color"] = [round(float(c), 5) for c in fg[:3]]
+            elif self.kind == 'gradient_fill':
+                settings["stops"] = [[0.0, 0.5, *(round(float(c), 5) for c in fg[:3])],
+                                     [1.0, 0.5, *(round(float(c), 5) for c in bg[:3])]]
+        if not self.layer_name:
+            from .layer_ops import _numbered_name
+            self.layer_name = _numbered_name(context.scene.bpsd_props, psd_engine.BLOCK_ADJUSTMENT_NAMES[self.kind])
+        return self.add_layer(context, lambda path, above_id, above_path: psd_engine.add_block_adjustment(
+            path, self.kind, settings, self.layer_name, above_id, above_path))
 
 
 class BPSD_OT_clean_orphans(bpy.types.Operator):

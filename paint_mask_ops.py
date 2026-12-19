@@ -269,7 +269,7 @@ def layer_selection(context, index, use_mask):
     """A layer's transparency (or its mask), canvas sized, bottom row first; None if it has none."""
     props = context.scene.bpsd_props
     item = props.layer_list[index]
-    if not use_mask and item.layer_type not in {'LAYER', 'SMART'}:
+    if not use_mask and item.layer_type not in {'LAYER', 'SMART', 'TEXT', 'SHAPE'}:
         return None
     src = ui_ops.find_loaded_image(props.active_psd_path, index, use_mask, item.layer_id)
     if src is None:
@@ -483,7 +483,7 @@ class BPSD_OT_stencil_from_layer(bpy.types.Operator):
         if not (0 <= index < len(props.layer_list)):
             return False
         item = props.layer_list[index]
-        if not (props.active_is_mask and item.has_mask) and item.layer_type not in {'LAYER', 'SMART'}:
+        if not (props.active_is_mask and item.has_mask) and item.layer_type not in {'LAYER', 'SMART', 'TEXT', 'SHAPE'}:
             cls.poll_message_set("Select a pixel layer or a mask")
             return False
         return True

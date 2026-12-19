@@ -3,7 +3,7 @@ bl_info = {
     "name": "BlenderPSD",
     "author": "Heinn",
     "version": (1, 1, 0),
-    "blender": (4, 0, 0),
+    "blender": (5, 0, 0),
     "location": "View3D > Sidebar",
     "description": "Example addon",
     "category": "3D View",
@@ -12,6 +12,7 @@ bl_info = {
 
 import os
 import json
+import math
 import bpy
 from bpy.app.handlers import persistent # type: ignore
 
@@ -22,6 +23,8 @@ from bpy.app.handlers import persistent # type: ignore
 os.environ.setdefault("BLOSC_NTHREADS", "1")
 
 from . import psd_engine
+from . import adjust_math
+from . import fill_place
 from . import layer_effects
 from . import fx_preview
 from . import ps_bridge
@@ -51,7 +54,27 @@ _psd_image_items = []
 _uv_map_items = []
 
 # Adjustment kinds Blender can edit and write back to the PSD
-EDITABLE_ADJUSTMENTS = {'gradient_map', 'posterize', 'levels', 'hue_saturation', 'curves'}
+EDITABLE_ADJUSTMENTS = {'gradient_map', 'posterize', 'levels', 'hue_saturation', 'curves', 'threshold',
+                        'brightness_contrast', 'exposure', 'color_balance', 'black_and_white', 'solid_color',
+                        'gradient_fill'}
+# The ones kept as raw tagged blocks, in adjust_math's settings format (Invert has no settings)
+BLOCK_ADJUSTMENTS = {'invert', 'threshold', 'brightness_contrast', 'exposure', 'color_balance', 'black_and_white',
+                     'solid_color', 'gradient_fill'}
+
+COLOR_BALANCE_TONES = [
+    ('SHADOWS', "Shadows", "Balance the shadows"),
+    ('MIDTONES', "Midtones", "Balance the midtones"),
+    ('HIGHLIGHTS', "Highlights", "Balance the highlights"),
+]
+_CB_KEYS = {'SHADOWS': "shadows", 'MIDTONES': "midtones", 'HIGHLIGHTS': "highlights"}
+
+GRADIENT_FILL_TYPES = [
+    ('linear', "Linear", "Shades from the start point to the end point in a straight line", 'IPO_LINEAR', 0),
+    ('radial', "Radial", "Shades from the center outwards in a circle", 'MESH_CIRCLE', 1),
+    ('angle', "Angle", "Shades counterclockwise around the center", 'DRIVER_ROTATIONAL_DIFFERENCE', 2),
+    ('reflected', "Reflected", "A linear gradient mirrored on both sides of the center", 'MOD_MIRROR', 3),
+    ('diamond', "Diamond", "Shades from the center outwards in a diamond", 'MESH_PLANE', 4),
+]
 
 # The Hue/Saturation values the sidebar edits: all hues, or one of Photoshop's six ranges
 HUE_SAT_CHANNELS = [
@@ -119,7 +142,7 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
             node_ops.update_gradient_map_preview(props, self.layer_id, self.get_gradient())
         elif self.adjustment_type == 'levels':
             node_ops.update_levels_preview(props, self.layer_id, self._adjustment_settings())
-        elif self.adjustment_type in ('hue_saturation', 'curves'):
+        elif self.adjustment_type in ('hue_saturation', 'curves') or self.adjustment_type in BLOCK_ADJUSTMENTS:
             node_ops.update_adjustment_preview(props, self.layer_id, self._adjustment_settings())
         else:
             node_ops.update_posterize_preview(props, self.layer_id, self.posterize_levels)
@@ -135,6 +158,29 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
 
     # Read only, from the PSD. Fill applies to the layer's own pixels but not its effects.
     fill_opacity: bpy.props.FloatProperty(default=1.0, min=0.0, max=1.0) # type: ignore
+    # Text and shape layers: whether the PSD has the pixels Photoshop renders for them (drawn transparent without)
+    stored_pixels: bpy.props.BoolProperty(default=True) # type: ignore
+    # Photoshop's lock flags (psd_engine.LOCK_TRANSPARENCY, ...); lock_transparency edits bit 0, saved with the layer
+    lock_flags: bpy.props.IntProperty(default=0) # type: ignore
+    is_lock_dirty: bpy.props.BoolProperty(default=False) # type: ignore
+
+    def _set_lock_transparency(self, value):
+        flags = (self.lock_flags | psd_engine.LOCK_TRANSPARENCY) if value else (self.lock_flags & ~psd_engine.LOCK_TRANSPARENCY)
+        if flags == self.lock_flags:
+            return
+        self.lock_flags = flags
+        if bpy.context.scene and bpy.context.scene.bpsd_props.is_applying_update:
+            return
+        self.is_lock_dirty = True
+        self.is_property_dirty = True
+        layer_ops.sync_alpha_lock(bpy.context)
+
+    lock_transparency: bpy.props.BoolProperty(
+        name="Lock Transparency",
+        description="Keep the layer's transparent areas as they are: painting changes only the color of its pixels",
+        get=lambda self: bool(self.lock_flags & psd_engine.LOCK_TRANSPARENCY),
+        set=lambda self, value: self._set_lock_transparency(value),
+    ) # type: ignore
     # The layer style as JSON (layer_effects.decode), empty when no effect is switched on
     effects: bpy.props.StringProperty() # type: ignore
     # Effect settings changed in the sidebar and not saved yet: {"<key>|<index>": {descriptor key: value}}
@@ -364,9 +410,10 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
     ) # type: ignore
 
     def get_gradient(self):
-        """Gradient map settings as a dict (psd_engine._gradient_map_settings format: method, reversed, dithered,
-        smoothness, stops as [location, midpoint, r, g, b]); None for other layers and for noise gradients."""
-        if self.adjustment_type != 'gradient_map' or not self.adjustment_data:
+        """Gradient map or gradient fill settings as a dict (psd_engine._gradient_map_settings format: method,
+        reversed, dithered, smoothness, stops as [location, midpoint, r, g, b]; fills add adjust_math's keys); None
+        for other layers and for noise gradients."""
+        if self.adjustment_type not in ('gradient_map', 'gradient_fill') or not self.adjustment_data:
             return None
         try:
             return json.loads(self.adjustment_data)
@@ -410,6 +457,182 @@ class BPSD_LayerItem(bpy.types.PropertyGroup):
         name="Dither", description="Add noise to reduce banding",
         get=lambda self: bool((self.get_gradient() or {}).get("dithered", False)),
         set=lambda self, value: self._set_gradient_key("dithered", bool(value)),
+    ) # type: ignore
+
+    # --- Invert ... Gradient Fill: adjust_math's settings in adjustment_data ---
+    def _block(self, kind):
+        return self._adjustment_settings() if self.adjustment_type == kind else None
+
+    def _get_block(self, kind, key, default, index=None):
+        settings = self._block(kind)
+        value = settings.get(key, default) if settings is not None else default
+        if index is not None:
+            value = value[index] if isinstance(value, (list, tuple)) and index < len(value) else default[index]
+        return value
+
+    def _set_block(self, kind, key, value, index=None):
+        settings = self._block(kind)
+        if settings is None:
+            return
+        if index is not None:
+            values = list(settings.get(key) or adjust_math.DEFAULTS[kind][key])
+            if values[index] == value:
+                return
+            values[index] = value
+            value = values
+        elif settings.get(key) == value:
+            return
+        settings[key] = value
+        self.adjustment_data = json.dumps(settings, separators=(',', ':'))
+
+    threshold_level: bpy.props.IntProperty(
+        name="Threshold Level", description="Pixels at least this light turn white, darker ones black",
+        min=1, max=255,
+        get=lambda self: int(self._get_block('threshold', "level", 128)),
+        set=lambda self, v: self._set_block('threshold', "level", int(v)),
+    ) # type: ignore
+
+    def _set_bc(self, key, value):
+        settings = self._block('brightness_contrast')
+        if settings is None:
+            return
+        if settings.get("legacy"):
+            value = min(max(int(value), -100), 100)
+        elif key == "contrast":
+            value = min(max(int(value), -50), 100)
+        self._set_block('brightness_contrast', key, int(value))
+
+    bc_brightness: bpy.props.IntProperty(
+        name="Brightness", min=-150, max=150,
+        get=lambda self: int(self._get_block('brightness_contrast', "brightness", 0)),
+        set=lambda self, v: self._set_bc("brightness", v),
+    ) # type: ignore
+    bc_contrast: bpy.props.IntProperty(
+        name="Contrast", min=-100, max=100,
+        get=lambda self: int(self._get_block('brightness_contrast', "contrast", 0)),
+        set=lambda self, v: self._set_bc("contrast", v),
+    ) # type: ignore
+
+    def _set_bc_legacy(self, value):
+        settings = self._block('brightness_contrast')
+        if settings is None or bool(settings.get("legacy")) == bool(value):
+            return
+        settings["legacy"] = bool(value)
+        limit = (-100, 100) if value else (-150, 150)
+        settings["brightness"] = min(max(int(settings.get("brightness", 0)), limit[0]), limit[1])
+        settings["contrast"] = min(max(int(settings.get("contrast", 0)), -100 if value else -50), 100)
+        self.adjustment_data = json.dumps(settings, separators=(',', ':'))
+
+    bc_legacy: bpy.props.BoolProperty(
+        name="Use Legacy", description="Photoshop's old linear brightness and contrast, which clip",
+        get=lambda self: bool(self._get_block('brightness_contrast', "legacy", False)),
+        set=lambda self, v: self._set_bc_legacy(v),
+    ) # type: ignore
+
+    exposure_exposure: bpy.props.FloatProperty(
+        name="Exposure", description="Brightens the highlights most, in stops", min=-20.0, max=20.0,
+        soft_min=-5.0, soft_max=5.0, step=10, precision=2,
+        get=lambda self: float(self._get_block('exposure', "exposure", 0.0)),
+        set=lambda self, v: self._set_block('exposure', "exposure", round(float(v), 4)),
+    ) # type: ignore
+    exposure_offset: bpy.props.FloatProperty(
+        name="Offset", description="Darkens or lightens the shadows and midtones, leaving the highlights",
+        min=-0.5, max=0.5, step=0.1, precision=4,
+        get=lambda self: float(self._get_block('exposure', "offset", 0.0)),
+        set=lambda self, v: self._set_block('exposure', "offset", round(float(v), 4)),
+    ) # type: ignore
+    exposure_gamma: bpy.props.FloatProperty(
+        name="Gamma Correction", description="Gamma applied after exposure and offset", min=0.01, max=9.99,
+        soft_max=3.0, step=1, precision=2,
+        get=lambda self: float(self._get_block('exposure', "gamma", 1.0)),
+        set=lambda self, v: self._set_block('exposure', "gamma", round(float(v), 4)),
+    ) # type: ignore
+
+    cb_tone: bpy.props.EnumProperty(
+        name="Tone", description="The tones the sliders balance", items=COLOR_BALANCE_TONES, default='MIDTONES',
+    ) # type: ignore
+    cb_cyan_red: bpy.props.IntProperty(
+        name="Cyan / Red", min=-100, max=100,
+        get=lambda self: int(self._get_block('color_balance', _CB_KEYS[self.cb_tone], [0, 0, 0], 0)),
+        set=lambda self, v: self._set_block('color_balance', _CB_KEYS[self.cb_tone], int(v), 0),
+    ) # type: ignore
+    cb_magenta_green: bpy.props.IntProperty(
+        name="Magenta / Green", min=-100, max=100,
+        get=lambda self: int(self._get_block('color_balance', _CB_KEYS[self.cb_tone], [0, 0, 0], 1)),
+        set=lambda self, v: self._set_block('color_balance', _CB_KEYS[self.cb_tone], int(v), 1),
+    ) # type: ignore
+    cb_yellow_blue: bpy.props.IntProperty(
+        name="Yellow / Blue", min=-100, max=100,
+        get=lambda self: int(self._get_block('color_balance', _CB_KEYS[self.cb_tone], [0, 0, 0], 2)),
+        set=lambda self, v: self._set_block('color_balance', _CB_KEYS[self.cb_tone], int(v), 2),
+    ) # type: ignore
+    cb_preserve_luminosity: bpy.props.BoolProperty(
+        name="Preserve Luminosity", description="Keep the brightness of the image while changing its colors",
+        get=lambda self: bool(self._get_block('color_balance', "preserve_luminosity", True)),
+        set=lambda self, v: self._set_block('color_balance', "preserve_luminosity", bool(v)),
+    ) # type: ignore
+
+    def _bw(index, name, description):
+        return bpy.props.IntProperty(
+            name=name, description=description, min=-200, max=300, subtype='PERCENTAGE',
+            get=lambda self: int(self._get_block('black_and_white', "weights", adjust_math.DEFAULTS['black_and_white']["weights"], index)),
+            set=lambda self, v: self._set_block('black_and_white', "weights", int(v), index),
+        )
+
+    bw_reds: _bw(0, "Reds", "How light reds turn") # type: ignore
+    bw_yellows: _bw(1, "Yellows", "How light yellows turn") # type: ignore
+    bw_greens: _bw(2, "Greens", "How light greens turn") # type: ignore
+    bw_cyans: _bw(3, "Cyans", "How light cyans turn") # type: ignore
+    bw_blues: _bw(4, "Blues", "How light blues turn") # type: ignore
+    bw_magentas: _bw(5, "Magentas", "How light magentas turn") # type: ignore
+    del _bw
+    bw_tint: bpy.props.BoolProperty(
+        name="Tint", description="Color the grays with the tint color",
+        get=lambda self: bool(self._get_block('black_and_white', "tint", False)),
+        set=lambda self, v: self._set_block('black_and_white', "tint", bool(v)),
+    ) # type: ignore
+    bw_tint_color: bpy.props.FloatVectorProperty(
+        name="Tint Color", subtype='COLOR_GAMMA', size=3, min=0.0, max=1.0,
+        get=lambda self: [float(c) for c in self._get_block('black_and_white', "tint_color", adjust_math.DEFAULTS['black_and_white']["tint_color"])],
+        set=lambda self, v: self._set_block('black_and_white', "tint_color", [round(float(c), 5) for c in v]),
+    ) # type: ignore
+
+    fill_color: bpy.props.FloatVectorProperty(
+        name="Color", subtype='COLOR_GAMMA', size=3, min=0.0, max=1.0,
+        get=lambda self: [float(c) for c in self._get_block('solid_color', "color", [0.0, 0.0, 0.0])],
+        set=lambda self, v: self._set_block('solid_color', "color", [round(float(c), 5) for c in v]),
+    ) # type: ignore
+
+    gradient_fill_type: bpy.props.EnumProperty(
+        name="Style", description="The gradient's shape", items=GRADIENT_FILL_TYPES,
+        get=lambda self: adjust_math.FILL_TYPES.index(self._get_block('gradient_fill', "type", 'linear'))
+        if self._get_block('gradient_fill', "type", 'linear') in adjust_math.FILL_TYPES else 0,
+        set=lambda self, v: self._set_block('gradient_fill', "type", adjust_math.FILL_TYPES[v]),
+    ) # type: ignore
+    gradient_fill_angle: bpy.props.FloatProperty(
+        name="Angle", description="The gradient's direction, counterclockwise from the right",
+        subtype='ANGLE', min=-math.pi, max=math.pi, step=100, precision=1,
+        get=lambda self: math.radians(float(self._get_block('gradient_fill', "angle", 90.0))),
+        set=lambda self, v: self._set_block('gradient_fill', "angle",
+                                            round((math.degrees(v) + 180.0) % 360.0 - 180.0, 2)),
+    ) # type: ignore
+    gradient_fill_scale: bpy.props.FloatProperty(
+        name="Scale", description="The gradient's length (Photoshop's dialog goes from 10 to 150 %, but it keeps "
+                                  "and draws any scale)",
+        subtype='PERCENTAGE', min=1.0, max=1000.0, soft_min=10.0, soft_max=150.0, precision=0,
+        get=lambda self: float(self._get_block('gradient_fill', "scale", 100.0)),
+        set=lambda self, v: self._set_block('gradient_fill', "scale", round(float(v), 2)),
+    ) # type: ignore
+    gradient_fill_offset: bpy.props.FloatVectorProperty(
+        name="Offset", description="Where the gradient's center sits, from the center of the layer or canvas",
+        size=2, subtype='XYZ', soft_min=-100.0, soft_max=100.0, precision=1, step=100,
+        get=lambda self: [float(c) for c in self._get_block('gradient_fill', "offset", [0.0, 0.0])],
+        set=lambda self, v: self._set_block('gradient_fill', "offset", [round(float(c), 3) for c in v]),
+    ) # type: ignore
+    gradient_fill_align: bpy.props.BoolProperty(
+        name="Align with Layer", description="Lay the gradient out in the layer's bounds instead of the canvas",
+        get=lambda self: bool(self._get_block('gradient_fill', "align", True)),
+        set=lambda self, v: self._set_block('gradient_fill', "align", bool(v)),
     ) # type: ignore
 
     # Channel Editing Properties
@@ -803,6 +1026,8 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
                 if item.effects:
                     # Only layers with effects add to it, so trees without any keep their signature
                     part += f":fx:{item.effects}"
+                if not item.stored_pixels:
+                    part += ":nopixels"
 
                 sig_parts.append(part)
             if any(item.effects for item in props.layer_list):
@@ -884,6 +1109,8 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
                 item.blend_mode = 'NORMAL'
             item.opacity = node.get('opacity', 1.0)
             item.fill_opacity = node.get('fill_opacity', 1.0)
+            item.stored_pixels = node.get('stored_pixels', True)
+            item.lock_flags = node.get('lock_flags', 0)
             effects = node.get('effects')
             item.effects = json.dumps(effects, separators=(',', ':')) if effects else ''
             for entry in (effects or {}).get("listing") or []:
@@ -983,6 +1210,12 @@ def auto_sync_check():
     # that under a live paint stroke.
     if ui_ops.paint_stroke_active():
         return 0.5
+
+    # A brush picked while a layer with Lock Transparency is selected
+    try:
+        layer_ops.sync_alpha_lock(context)
+    except Exception as e:
+        print(f"BPSD: Lock Transparency: {e}")
 
     props = context.scene.bpsd_props
     path = props.active_psd_path
@@ -1156,6 +1389,8 @@ classes = (
     ui_ops.BPSD_OT_add_levels,
     ui_ops.BPSD_OT_add_curves,
     ui_ops.BPSD_OT_add_hue_saturation,
+    ui_ops.BPSD_OT_add_block_adjustment,
+    fill_place.BPSD_OT_place_gradient,
     gradient_editor.BPSD_OT_open_gradient_editor,
     gradient_editor.BPSD_OT_gradient_editor,
     ui_ops.BPSD_OT_clean_orphans,
@@ -1190,6 +1425,7 @@ classes = (
 
 @persistent
 def bpsd_load_post_handler(dummy):
+    layer_ops.release_alpha_lock(restore=False)
     for scene in bpy.data.scenes:
         if hasattr(scene, 'bpsd_props'):
             props = scene.bpsd_props
@@ -1272,6 +1508,7 @@ def bpsd_undo_post_handler(scene, *args):
 
 @persistent
 def bpsd_save_pre_handler(dummy):
+    layer_ops.release_alpha_lock()
     try:
         for scene in bpy.data.scenes:
             if hasattr(scene, 'bpsd_props'):
@@ -1281,6 +1518,11 @@ def bpsd_save_pre_handler(dummy):
                     break
     except Exception as e:
         print(f"BPSD Save Pre Error: {e}")
+
+@persistent
+def bpsd_save_post_handler(dummy):
+    layer_ops.sync_alpha_lock(bpy.context)
+
 
 def register():
     for cls in classes:
@@ -1300,6 +1542,7 @@ def register():
     gpu_comp.register()
     bpy.app.handlers.load_post.append(bpsd_load_post_handler)
     bpy.app.handlers.save_pre.append(bpsd_save_pre_handler)
+    bpy.app.handlers.save_post.append(bpsd_save_post_handler)
     bpy.app.handlers.undo_pre.append(bpsd_undo_pre_handler)
     bpy.app.handlers.redo_pre.append(bpsd_undo_pre_handler)
     bpy.app.handlers.undo_post.append(bpsd_undo_post_handler)
@@ -1314,6 +1557,9 @@ def unregister():
         bpy.app.handlers.load_post.remove(bpsd_load_post_handler)
     if bpsd_save_pre_handler in bpy.app.handlers.save_pre:
         bpy.app.handlers.save_pre.remove(bpsd_save_pre_handler)
+    if bpsd_save_post_handler in bpy.app.handlers.save_post:
+        bpy.app.handlers.save_post.remove(bpsd_save_post_handler)
+    layer_ops.release_alpha_lock()
     for handlers, fn in ((bpy.app.handlers.undo_pre, bpsd_undo_pre_handler),
                          (bpy.app.handlers.redo_pre, bpsd_undo_pre_handler),
                          (bpy.app.handlers.undo_post, bpsd_undo_post_handler),

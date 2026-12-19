@@ -18,6 +18,14 @@ ADJUSTMENT_ICONS = {
     'gradient_map': 'COLOR',
     'posterize': 'IPO_CONSTANT',
     'levels': 'SEQ_HISTOGRAM',
+    'invert': 'SELECT_DIFFERENCE',
+    'threshold': 'IMAGE_ZDEPTH',
+    'brightness_contrast': 'LIGHT_SUN',
+    'exposure': 'LIGHT',
+    'color_balance': 'MOD_TINT',
+    'black_and_white': 'SEQ_LUMA_WAVEFORM',
+    'solid_color': 'SNAP_FACE',
+    'gradient_fill': 'NODE_TEXTURE',
 }
 
 
@@ -27,6 +35,10 @@ def get_icon(item):
             return 'FILE_FOLDER'
         case 'SMART':
             return 'OUTLINER_DATA_LATTICE'
+        case 'TEXT':
+            return 'OUTLINER_OB_FONT'
+        case 'SHAPE':
+            return 'OUTLINER_OB_CURVE'
         case 'ADJUSTMENT':
             return ADJUSTMENT_ICONS.get(item.adjustment_type, 'CURVE_DATA')
         case 'UNKNOWN':
@@ -65,37 +77,68 @@ def _dropdown(pill, menu):
     sub.menu(menu, text="", icon='DOWNARROW_HLT')
 
 
+# The selected layer's name row, a little taller than the rows under it: the layer is what they belong to
+NAME_ROW_SCALE = 1.15
+
+
 def draw_layer_toolbar(layout, props, item):
-    """The name, then clipping / mask / style as packed pills; "stencil from layer" last, at Blender's own gap
-    (painting, not the PSD), like the stencil button of the Layers toolbar."""
+    """The name, then clipping / mask / style / lock as packed pills; "stencil from layer" last, at Blender's own
+    gap (painting, not the PSD), like the stencil button of the Layers toolbar."""
     row = layout.row()
+    row.scale_y = NAME_ROW_SCALE
     row.prop(item, "name", text="", icon=get_icon(item))
-    clip, mask, style = _pills(row, (1, PAIR, 1))
+    clip, mask, style, lock = _pills(row, (1, PAIR, 1, 1))
     clip.operator("bpsd.set_clipping_mask", text="", icon='TRACKING_FORWARDS', depress=item.is_clipping_mask)
     mask_on = props.active_is_mask and item.has_mask and not props.stencil_is_target
     mask.operator("bpsd.mask_button", text="", icon='MOD_MASK', depress=mask_on)
     _dropdown(mask, "BPSD_MT_layer_mask")
     style.menu("BPSD_MT_layer_style", text="", icon='SHADERFX')
+    # Photoshop locks the transparency of pixel layers only
+    lock.enabled = item.layer_type == 'LAYER'
+    lock.prop(item, "lock_transparency", text="", icon='IMAGE_ALPHA', toggle=True)
     (stencil,) = _pills(row, (PAIR,))
-    stencil.enabled = item.layer_type in {'LAYER', 'SMART'} or (props.active_is_mask and item.has_mask)
+    stencil.enabled = item.layer_type in {'LAYER', 'SMART', 'TEXT', 'SHAPE'} or (props.active_is_mask and item.has_mask)
     stencil.operator("bpsd.stencil_from_layer", text="", icon='SELECT_SET')
     _dropdown(stencil, "BPSD_MT_stencil_from_layer")
 
 
-def draw_layer_panel(layout, props, item):
-    draw_layer_toolbar(layout, props, item)
+def _layer_notes(col, item):
+    """What the sidebar can't change about the layer."""
+    if item.layer_type in {'TEXT', 'SHAPE'}:
+        what = "text" if item.layer_type == 'TEXT' else "shape"
+        if item.stored_pixels:
+            col.label(text=f"Read only: edit the {what} in Photoshop", icon='INFO')
+        else:
+            col.label(text="No pixels stored: drawn transparent", icon='ERROR')
+    elif item.layer_type == 'SMART':
+        col.label(text="Smart Object: read only", icon='INFO')
 
-    col = layout.column(align=True)
+
+def draw_layer_header(layout, props, item, visualized):
+    """The selected layer itself: name, toolbar, blend mode, opacity and fill, in a box its properties and style
+    hang under."""
+    box = layout.box()
+    draw_layer_toolbar(box, props, item)
+    col = box.column(align=True)
     row = col.row(align=True)
     # Adjustments the preview can compute use their real blend mode; the rest
     # get a stand-in colour with its own mode (Adjustment Visualization below)
-    visualized = item.layer_type == 'ADJUSTMENT' and not node_ops.is_live_adjustment(item)
     row.prop(item, "adj_vis_blend_mode" if visualized else "blend_mode", text="")
     row.prop(item, "opacity", text="Opacity", slider=True)
     if item.layer_type == "LAYER":
         op = row.operator("bpsd.load_layer", text="", icon='FILE_REFRESH')
         op.layer_path = item.path
         op.layer_id = item.layer_id
+    if item.fill_opacity < 0.999:
+        col.label(text=f"Fill: {round(item.fill_opacity * 100)}% (set in Photoshop)", icon='MOD_OPACITY')
+    _layer_notes(col, item)
+
+
+def draw_layer_panel(layout, props, item):
+    # Fill layers are drawn too: no stand-in
+    visualized = (item.layer_type == 'ADJUSTMENT' and not node_ops.is_live_adjustment(item)
+                  and not node_ops.is_fill(item))
+    draw_layer_header(layout, props, item, visualized)
 
     draw_adjustment(layout, props, item, visualized)
     draw_layer_effects(layout, props, item)
@@ -137,7 +180,76 @@ def draw_levels(col, item):
 EFFECT_SETTINGS_CLOSED = True
 
 ADJUSTMENT_LABELS = {'gradient_map': "Gradient Map", 'levels': "Levels", 'posterize': "Posterize",
-                     'hue_saturation': "Hue/Saturation", 'curves': "Curves"}
+                     'hue_saturation': "Hue/Saturation", 'curves': "Curves", 'invert': "Invert",
+                     'threshold': "Threshold", 'brightness_contrast': "Brightness/Contrast", 'exposure': "Exposure",
+                     'color_balance': "Color Balance", 'black_and_white': "Black & White",
+                     'solid_color': "Solid Color", 'gradient_fill': "Gradient Fill"}
+
+
+def draw_block_adjustment(col, props, item):
+    """The settings of Invert ... Gradient Fill (adjust_math's kinds), laid out like Photoshop's. False when the
+    kind isn't one of them."""
+    kind = item.adjustment_type
+    if kind == 'invert':
+        col.label(text="No settings", icon='INFO')
+    elif kind == 'threshold':
+        col.prop(item, "threshold_level", slider=True)
+    elif kind == 'brightness_contrast':
+        sub = col.column(align=True)
+        sub.prop(item, "bc_brightness", slider=True)
+        sub.prop(item, "bc_contrast", slider=True)
+        col.prop(item, "bc_legacy")
+    elif kind == 'exposure':
+        sub = col.column(align=True)
+        sub.prop(item, "exposure_exposure", slider=True)
+        sub.prop(item, "exposure_offset", slider=True)
+        sub.prop(item, "exposure_gamma", slider=True)
+    elif kind == 'color_balance':
+        col.row().prop(item, "cb_tone", expand=True)
+        sub = col.column(align=True)
+        sub.prop(item, "cb_cyan_red", slider=True)
+        sub.prop(item, "cb_magenta_green", slider=True)
+        sub.prop(item, "cb_yellow_blue", slider=True)
+        col.prop(item, "cb_preserve_luminosity")
+    elif kind == 'black_and_white':
+        sub = col.column(align=True)
+        for name in ("bw_reds", "bw_yellows", "bw_greens", "bw_cyans", "bw_blues", "bw_magentas"):
+            sub.prop(item, name, slider=True)
+        row = col.row()
+        row.prop(item, "bw_tint")
+        tint = row.row()
+        tint.enabled = item.bw_tint
+        tint.prop(item, "bw_tint_color", text="")
+    elif kind == 'solid_color':
+        col.prop(item, "fill_color", text="")
+    elif kind == 'gradient_fill':
+        draw_gradient_fill(col, props, item)
+    else:
+        return False
+    return True
+
+
+def draw_gradient_fill(col, props, item):
+    gradient = item.get_gradient()
+    if gradient is None:
+        col.label(text="Gradient can only be edited in Photoshop", icon='INFO')
+        return
+    gradient_ramp.draw(col, props, item, gradient)
+    row = col.row(align=True)
+    row.prop(item, "gradient_fill_type", text="")
+    row.prop(item, "gradient_method", text="")
+    sub = col.column(align=True)
+    sub.prop(item, "gradient_fill_angle")
+    sub.prop(item, "gradient_fill_scale")
+    row = col.row(align=True)
+    row.prop(item, "gradient_fill_offset", index=0, text="Offset X")
+    row.prop(item, "gradient_fill_offset", index=1, text="Y")
+    row = col.row(align=True)
+    row.scale_y = 0.8
+    row.prop(item, "gradient_reversed", toggle=True)
+    row.prop(item, "gradient_dithered", toggle=True)
+    row.prop(item, "gradient_fill_align", text="Align", toggle=True)
+    col.operator("bpsd.place_gradient", text="Place in Image Editor", icon='IPO_LINEAR')
 
 
 def draw_hue_saturation(col, item):
@@ -180,6 +292,8 @@ def draw_adjustment(layout, props, item, visualized):
         draw_hue_saturation(col, item)
     elif item.adjustment_type == 'curves' and item.adjustment_data:
         curves_widget.draw(col, props, item)
+    elif item.adjustment_data and draw_block_adjustment(col, props, item):
+        pass
     else:
         col.label(text="Edited in Photoshop only", icon='INFO')
     if visualized:
@@ -235,21 +349,16 @@ def draw_layer_effects(layout, props, item):
     """The layer style: each effect with its own eye and, for the effects the preview draws, its settings in a
     sub-panel (effect_props), details in the name's tooltip."""
     effects = item.get_effects()
-    if not effects and item.fill_opacity >= 0.999:
-        return
+    if not effects:
+        return                      # the toolbar's style menu adds the first effect
     header, body = layout.panel("BPSD_layer_style", default_closed=False)
     header.label(text="Layer Style", icon='SHADERFX')
-    if effects:
-        visible = effects.get("visible", True)
-        header.operator("bpsd.toggle_effects_visible", text="", emboss=False,
-                        icon='HIDE_OFF' if visible else 'HIDE_ON')
+    header.menu("BPSD_MT_layer_style", text="", icon='ADD')
+    visible = effects.get("visible", True)
+    header.operator("bpsd.toggle_effects_visible", text="", emboss=False, icon='HIDE_OFF' if visible else 'HIDE_ON')
     if body is None:
         return
     col = body.column(align=True)
-    if item.fill_opacity < 0.999:
-        col.label(text=f"Fill: {round(item.fill_opacity * 100)}%", icon='MOD_OPACITY')
-    if not effects:
-        return
     hidden = not effects.get("visible", True)
     drawn = fx_preview.drawn_effect_dicts(props, item)
     any_drawn = False
@@ -289,6 +398,11 @@ def draw_layer_effects(layout, props, item):
             warn = row.row(align=True)
             warn.alignment = 'RIGHT'
             warn.label(text="", icon='ERROR')
+        if entry["key"]:
+            x = row.row(align=True)
+            x.alignment = 'RIGHT'
+            remove = x.operator("bpsd.remove_effect", text="", icon='X', emboss=False)
+            remove.key, remove.index = entry["key"], entry["index"]
         if sub_body is not None:
             box = sub_body.box()
             box.active = entry["enabled"] and not hidden
@@ -365,20 +479,21 @@ def draw_layer_tools(col, props, item, visualized):
 # --- the panel ----------------------------------------------------------------------------------------------------
 
 def draw_layers_header(layout, props):
-    """"Layers" and the stack's toolbar as packed pills, then the stencil button at the right edge (kept apart: it
-    is about painting, not the PSD)."""
+    """The stack's toolbar as packed pills, then the stencil button at the right edge (kept apart: it is about
+    painting, not the PSD)."""
     from . import paint_mask_ops
     row = layout.row()
     left = row.row()
-    left.alignment = 'LEFT'         # the label and pills at their own widths: nothing squeezes "Layers"
-    left.label(text="Layers")
-    order, add, group, delete = _pills(left, (2, PAIR, PAIR, 1))
+    left.alignment = 'LEFT'         # the pills at their own widths
+    order, add, group, copy, delete = _pills(left, (2, PAIR, PAIR, 2, 1))
     order.operator("bpsd.move_layer", text="", icon='TRIA_UP').direction = 'UP'
     order.operator("bpsd.move_layer", text="", icon='TRIA_DOWN').direction = 'DOWN'
     add.operator("bpsd.add_layer", text="", icon='ADD').kind = 'LAYER'
     _dropdown(add, "BPSD_MT_add_layer")
     group.operator("bpsd.group_layer", text="", icon='NEWFOLDER')
     _dropdown(group, "BPSD_MT_move_to_group")
+    copy.operator("bpsd.duplicate_layer", text="", icon='DUPLICATE')
+    copy.operator("bpsd.merge_down", text="", icon='AUTOMERGE_ON')
     delete.operator("bpsd.delete_layer", text="", icon='TRASH')
     right = row.row()
     right.alignment = 'RIGHT'

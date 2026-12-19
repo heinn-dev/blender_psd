@@ -1,9 +1,10 @@
 import bisect
 import json
 import math
+import os
 import bpy
 import numpy as np
-from . import atlas, fx_preview, ui_ops
+from . import adjust_math, atlas, fx_preview, psd_engine, ui_ops
 
 # How the PSD node graph reproduces Photoshop's composite.
 #
@@ -96,7 +97,7 @@ SEQUENCE_GATES = bpy.app.version < (5, 1, 0)
 # Bump when the generated graph changes shape: trees built by an older version
 # are rebuilt instead of patched by the update operator. A tree built with the
 # gates and one without count as different versions.
-GRAPH_VERSION = 14 + (0 if SEQUENCE_GATES else 1000)
+GRAPH_VERSION = 15 + (0 if SEQUENCE_GATES else 1000)
 
 # EEVEE compiles a material that can be see-through several times over (its depth and shadow passes evaluate the
 # whole tree for the alpha), an opaque one once: on colors28, ~2 s of frozen viewport against ~0.5 s for each new
@@ -260,13 +261,19 @@ def is_isolated(item, has_clips):
 
 
 # Adjustment kinds the preview computes (photoshopapi's adjustment_type names)
-LIVE_ADJUSTMENTS = {'hue_saturation', 'curves', 'levels', 'gradient_map', 'posterize'}
+LIVE_ADJUSTMENTS = {'hue_saturation', 'curves', 'levels', 'gradient_map', 'posterize', 'invert', 'threshold',
+                    'brightness_contrast', 'exposure', 'color_balance', 'black_and_white'}
+# Fill layers the preview draws: content of their own, not a recolouring of what is under them
+FILL_ADJUSTMENTS = {'solid_color', 'gradient_fill'}
 
 
 def adjustment_settings(item):
     """Decoded settings of an adjustment layer the preview computes, else None."""
-    if (item.layer_type != 'ADJUSTMENT' or item.adjustment_type not in LIVE_ADJUSTMENTS
-            or not item.adjustment_data):
+    if item.layer_type != 'ADJUSTMENT' or item.adjustment_type not in LIVE_ADJUSTMENTS:
+        return None
+    if item.adjustment_type == 'invert':
+        return {}                       # nothing to set
+    if not item.adjustment_data:
         return None
     try:
         return json.loads(item.adjustment_data)
@@ -278,8 +285,54 @@ def is_live_adjustment(item):
     return adjustment_settings(item) is not None
 
 
+def fill_settings(item):
+    """Decoded settings of a Solid Color or Gradient Fill layer (adjust_math's format), else None."""
+    if item.layer_type != 'ADJUSTMENT' or item.adjustment_type not in FILL_ADJUSTMENTS or not item.adjustment_data:
+        return None
+    try:
+        return json.loads(item.adjustment_data)
+    except ValueError:
+        return None
+
+
+def is_fill(item):
+    return fill_settings(item) is not None
+
+
+def is_drawn_empty(item):
+    """A text or shape layer the PSD has no pixels for: drawn transparent, its effects and clipped layers left
+    out (as they would draw nothing on it anyway)."""
+    return item.layer_type in psd_engine.STORED_PIXEL_TYPES and not item.stored_pixels
+
+
+def fill_color_at(settings, t):
+    """sRGB-encoded colour of a gradient at t, as gradient maps draw it (adjust_math.fill_lut's color_at)."""
+    return [_srgb_encode(c) for c in gradient_color(settings, t)]
+
+
+def fill_image(props, item, settings):
+    """A gradient fill drawn into a canvas-sized image for the node tree (numpy, adjust_math.render_fill), drawn
+    again when its settings change."""
+    w, h = max(int(props.psd_width), 1), max(int(props.psd_height), 1)
+    name = f"BPSD Fill {item.layer_id} {os.path.basename(props.active_psd_path)}"[:63]
+    key = json.dumps([settings, w, h], sort_keys=True)
+    img = bpy.data.images.get(name)
+    if img is not None and (tuple(img.size) != (w, h) or img.get("bpsd_fill_key") == key):
+        if tuple(img.size) == (w, h):
+            return img
+        bpy.data.images.remove(img)
+        img = None
+    if img is None:
+        img = bpy.data.images.new(name, width=w, height=h, alpha=True)
+    pixels = adjust_math.render_fill(settings, w, h, fill_color_at, settings.get("layer_bounds"))
+    img.pixels.foreach_set(np.ascontiguousarray(pixels[::-1]).ravel())
+    img["bpsd_fill_key"] = key
+    img.update()
+    return img
+
+
 def unit_blend_mode(item):
-    if item.layer_type == 'ADJUSTMENT' and not is_live_adjustment(item):
+    if item.layer_type == 'ADJUSTMENT' and not is_live_adjustment(item) and not is_fill(item):
         return item.adj_vis_blend_mode
     if item.blend_mode == 'PASSTHROUGH':
         return 'NORMAL'
@@ -814,6 +867,37 @@ def _posterize_body(g, c, levels):
 POSTERIZE_GROUP = ".BPSD Posterize"
 
 
+def _black_and_white_body(g, c, reds, yellows, greens, cyans, blues, magentas):
+    # Photoshop, measured: min + (mid - min) * the weight of the hue between the two largest channels (yellow, cyan
+    # or magenta) + (max - mid) * the weight of the largest channel's hue. Ties change nothing (their span is 0).
+    r, gr, b = g.separate(c)
+    mx = g.math('MAXIMUM', g.math('MAXIMUM', r, gr), b)
+    mn = g.math('MINIMUM', g.math('MINIMUM', r, gr), b)
+    md = g.math('SUBTRACT', g.math('SUBTRACT', g.math('ADD', g.math('ADD', r, gr), b), mx), mn)
+    r_max = g.math('MULTIPLY', g.math('GREATER_THAN', r, gr), g.math('GREATER_THAN', r, b))
+    primary = g.mix(r_max, g.mix(g.math('GREATER_THAN', gr, b), blues, greens, 'FLOAT'), reds, 'FLOAT')
+    r_min = g.math('MULTIPLY', g.math('LESS_THAN', r, gr), g.math('LESS_THAN', r, b))
+    secondary = g.mix(r_min, g.mix(g.math('LESS_THAN', gr, b), yellows, magentas, 'FLOAT'), cyans, 'FLOAT')
+    grey = g.math('ADD', g.math('ADD', mn, g.math('MULTIPLY', g.math('SUBTRACT', md, mn), secondary)),
+                  g.math('MULTIPLY', g.math('SUBTRACT', mx, md), primary), clamp=True)
+    return (g.combine(grey, grey, grey),)
+
+
+BLACK_AND_WHITE_GROUP = ".BPSD Black & White"
+
+
+def black_and_white_group():
+    """Photoshop's Black & White grey (weights as fractions), on sRGB-encoded colour."""
+    return _shared_group(
+        BLACK_AND_WHITE_GROUP,
+        [("Color", 'NodeSocketColor'), ("Reds", 'NodeSocketFloat'), ("Yellows", 'NodeSocketFloat'),
+         ("Greens", 'NodeSocketFloat'), ("Cyans", 'NodeSocketFloat'), ("Blues", 'NodeSocketFloat'),
+         ("Magentas", 'NodeSocketFloat')],
+        [("Color", 'NodeSocketColor')],
+        _black_and_white_body,
+    )
+
+
 def posterize_group():
     """Posterize with Photoshop's levels (2..255), on sRGB-encoded colour."""
     return _shared_group(
@@ -1106,7 +1190,9 @@ def gradient_color(settings, t):
     light and Perceptual blends in Oklab. Smoothness makes each channel a
     uniform Catmull-Rom spline through the stops (the tangent at a stop is
     smoothness * half the step across it plus (1 - smoothness) * the
-    segment's own step), clamped to each segment's two stop values. A stop's
+    segment's own step), clamped to each segment's two stop values for
+    Classic and Perceptual; Linear overshoots and is only clamped to 0..1
+    once back in RGB (measured: within ~2 levels, clamping it 30 off). A stop's
     midpoint remaps the run into it piecewise linearly. Transparency is
     ignored, as Photoshop does for gradient maps.
     """
@@ -1141,7 +1227,7 @@ def gradient_color(settings, t):
         t0 = s * (p1 - p[max(k - 1, 0)]) / 2 + (1 - s) * step
         t1 = s * (p[min(k + 2, n - 1)] - p0) / 2 + (1 - s) * step
         v = (2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * t0 + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * t1
-        out.append(min(max(v, min(p0, p1)), max(p0, p1)))
+        out.append(v if method == 'linear' else min(max(v, min(p0, p1)), max(p0, p1)))
     return tuple(min(max(x, 0.0), 1.0) for x in _from_space(tuple(out), method))
 
 
@@ -1597,6 +1683,17 @@ class _PSDBuilder:
             self.x += self.COLUMN + 60
             return self.encode(tex.outputs['Color'], y, frame, item), tex.outputs['Alpha']
 
+        fill = fill_settings(item)
+        if fill is not None:
+            if item.adjustment_type == 'solid_color':
+                rgb = self.new('ShaderNodeRGB', self.x, y, frame, item, "Fill Color")
+                _set(rgb.outputs[0], "default_value", (*[_srgb_decode(c) for c in fill.get("color", (0, 0, 0))], 1.0))
+                self.x += self.COLUMN
+                return self.encode(rgb.outputs[0], y, frame, item), 1.0
+            tex = self.texture(fill_image(self.props, item, fill), "Gradient Fill", y, frame, item, uv, False)
+            self.x += self.COLUMN + 60
+            return self.encode(tex.outputs['Color'], y, frame, item), tex.outputs['Alpha']
+
         if item.layer_type == 'ADJUSTMENT':
             rgb = self.new('ShaderNodeRGB', self.x, y, frame, item, "Adj Color")
             _set(rgb.outputs[0], "default_value", (*item.adj_vis_color, 1.0))
@@ -1624,7 +1721,50 @@ class _PSDBuilder:
             return self.posterize(item, settings, below, y, frame)
         if item.adjustment_type == 'levels':
             return self.levels(item, settings, below, y, frame)
+        if item.adjustment_type == 'invert':
+            node = self.new('ShaderNodeInvert', self.x, y, frame, item, "Invert")
+            self.links.new(below, node.inputs['Color'])
+            self.x += self.COLUMN
+            return node.outputs['Color']
+        if item.adjustment_type == 'threshold':
+            lum = self.new('ShaderNodeVectorMath', self.x, y, frame, item, "Luminance")
+            _set(lum, "operation", 'DOT_PRODUCT')
+            self.links.new(below, lum.inputs[0])
+            _set(lum.inputs[1], "default_value", adjust_math.LUMA_PS)
+            self.x += self.COLUMN
+            # Photoshop: white where round(255 luminance) >= level
+            return self.math('GREATER_THAN', lum.outputs['Value'], (int(settings.get("level", 128)) - 0.5) / 255.0,
+                             y, frame, item, "Threshold")
+        if item.adjustment_type == 'color_balance':
+            return self.levels(item, adjust_math.color_balance_levels(settings), below, y, frame)
+        if item.adjustment_type == 'brightness_contrast':
+            return self.tone_curve(item, adjust_math.brightness_contrast_curve(settings), below, y, frame,
+                                   "Brightness/Contrast")
+        if item.adjustment_type == 'exposure':
+            return self.tone_curve(item, adjust_math.exposure_curve(settings), below, y, frame, "Exposure")
+        if item.adjustment_type == 'black_and_white':
+            weights = [float(w) / 100.0 for w in settings.get("weights", adjust_math.DEFAULTS['black_and_white']["weights"])]
+            node = self.group_node(black_and_white_group(), y, frame, item, "Black & White", Color=below,
+                                   **dict(zip(("Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas"), weights)))
+            if not settings.get("tint"):
+                return node.outputs['Color']
+            # The tint is Photoshop's Color blend of the tint colour onto the grey (measured)
+            tinted = self.group_node(blend_group('COLOR'), y, frame, item, "Tint", Backdrop=node.outputs['Color'],
+                                     Layer=(*settings.get("tint_color", (0.0, 0.0, 0.0)), 1.0))
+            return tinted.outputs['Color']
         return self.hue_saturation(item, settings, below, y, frame)
+
+    def tone_curve(self, item, f, below, y, frame, label):
+        """One curve for all channels (f over 0..1, sRGB-encoded), as an RGB Curves node."""
+        table = [(x, v[0]) for x, v in _fit_polyline(lambda x: (float(f(x)),), {0.0, 1.0}, 64)]
+        if all(abs(v - x) < 1e-6 for x, v in table):
+            return below
+        node = self.new('ShaderNodeRGBCurve', self.x, y, frame, item, label)
+        _set(node, "width", 240)
+        fill_rgb_curves(node, [table] * 3)
+        self.links.new(below, node.inputs['Color'])
+        self.x += self.COLUMN + 60
+        return node.outputs['Color']
 
     def levels(self, item, settings, below, y, frame):
         # Always a node, even when it changes nothing: edits refill it in place (update_levels_preview)
@@ -1769,6 +1909,8 @@ class _PSDBuilder:
 
     def unit(self, index, item, clips, backdrop, y, uv):
         """One layer (or group) plus the layers clipped onto it."""
+        if is_drawn_empty(item):
+            return backdrop
         adjusts = is_live_adjustment(item)
         if adjusts and backdrop is None:
             return None                    # nothing underneath to adjust
@@ -1786,6 +1928,8 @@ class _PSDBuilder:
         color, shape = result
 
         for clip_index, clip in clips:
+            if is_drawn_empty(clip):
+                continue
             c_frame = self.frame(clip, y + 400)
             c_frame["bpsd_isolated"] = True
             clip_result = self.content(clip_index, clip, y + 400, c_frame, uv, color)

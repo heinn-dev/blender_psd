@@ -16,6 +16,8 @@ from . import stack_undo
 from . import ps_bridge
 from . import sync_prefs
 from . import ui_ops
+from . import layer_effects
+from . import layer_style
 
 
 # --- helpers ------------------------------------------------------------------------------------------------------
@@ -432,20 +434,134 @@ class BPSD_OT_move_to_group(bpy.types.Operator):
             p, item.layer_id, item.path, self.group_id, self.group_path) or None, select_id=item.layer_id)
 
 
+class BPSD_OT_duplicate_layer(bpy.types.Operator):
+    bl_idname = "bpsd.duplicate_layer"
+    bl_label = "Duplicate Layer"
+    bl_description = "Copy the selected layer (a group with its layers) right above it, named \"<name> copy\""
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _connected(context) and active_item(context.scene.bpsd_props) is not None
+
+    def execute(self, context):
+        item = active_item(context.scene.bpsd_props)
+        return structure_edit(self, context, "Duplicate Layer",
+                              lambda p: psd_engine.duplicate_layer(p, item.layer_id, item.path), select_mask=False)
+
+
+def layer_below(props, index):
+    """Index of the layer right under the one at index in the same group, -1 if there is none."""
+    end = children_end(props, index)
+    if end < len(props.layer_list) and props.layer_list[end].indent == props.layer_list[index].indent:
+        return end
+    return -1
+
+
+def merge_problem(props, index):
+    """Why the layer at index can't be merged down, None if it can."""
+    item = props.layer_list[index]
+    if item.layer_type == 'GROUP':
+        return "Merge Down merges a layer, not a group"
+    below = layer_below(props, index)
+    if below < 0:
+        return f"There is no layer under '{item.name}' in its group"
+    lower = props.layer_list[below]
+    if lower.layer_type != 'LAYER':
+        return f"'{lower.name}' isn't a pixel layer: a layer merges into a pixel layer"
+    if not (item.is_visible and lower.is_visible):
+        return "Show both layers first: Photoshop doesn't merge hidden layers"
+    return None
+
+
+def _ensure_loaded(context, index, use_mask=False):
+    """Load a layer's colour (or mask) image if it isn't. Whether it is loaded now."""
+    props = context.scene.bpsd_props
+    item = props.layer_list[index]
+    if ui_ops.find_loaded_image(props.active_psd_path, index, use_mask, item.layer_id) is not None:
+        return True
+    was_mask = props.active_is_mask
+    props.active_is_mask = use_mask               # load_layer loads the colour or the mask by this
+    try:
+        bpy.ops.bpsd.load_layer('EXEC_DEFAULT', layer_path=item.path, layer_id=item.layer_id)
+    finally:
+        props.active_is_mask = was_mask
+    return ui_ops.find_loaded_image(props.active_psd_path, index, use_mask, item.layer_id) is not None
+
+
+class BPSD_OT_merge_down(bpy.types.Operator):
+    bl_idname = "bpsd.merge_down"
+    bl_label = "Merge Down"
+    bl_description = ("Merge the selected layer into the pixel layer under it, as it shows (its mask, blend mode and "
+                      "effects applied). The lower layer keeps its name, blend mode, mask and style")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        item = active_item(context.scene.bpsd_props)
+        return _connected(context) and item is not None and item.layer_type != 'GROUP'
+
+    def execute(self, context):
+        from . import gpu_comp
+        props = context.scene.bpsd_props
+        index = props.active_layer_index
+        problem = merge_problem(props, index)
+        if problem:
+            self.report({'ERROR'}, problem)
+            return {'CANCELLED'}
+        if not gpu_comp.can_run():
+            self.report({'ERROR'}, "Merge Down draws the result on the GPU, which isn't available here.")
+            return {'CANCELLED'}
+        below = layer_below(props, index)
+        upper, lower = props.layer_list[index], props.layer_list[below]
+        loaded = _ensure_loaded(context, below)
+        if upper.layer_type in {'LAYER', 'SMART', 'TEXT', 'SHAPE'} and upper.stored_pixels:
+            loaded = _ensure_loaded(context, index) and loaded
+        if upper.has_mask and upper.mask_enabled:
+            loaded = _ensure_loaded(context, index, True) and loaded
+        if not loaded:
+            self.report({'ERROR'}, "Merge Down: could not load the layers' pixels.")
+            return {'CANCELLED'}
+        ids = (upper.layer_id, upper.path, lower.layer_id, lower.path)
+
+        def merge(psd_path):
+            pixels = gpu_comp.merged_pixels(props, below, index)
+            if pixels is None:
+                raise RuntimeError("the GPU couldn't draw the result")
+            return psd_engine.merge_down(psd_path, *ids, pixels)
+        return structure_edit(self, context, "Merge Down", merge, select_mask=False, pixels=True)
+
+
 class BPSD_MT_add_layer(bpy.types.Menu):
     bl_label = "New"
 
     def draw(self, context):
         layout = self.layout
-        layout.operator("bpsd.add_layer", text="Layer", icon='IMAGE_DATA').kind = 'LAYER'
-        layout.operator("bpsd.add_layer", text="Group", icon='FILE_FOLDER').kind = 'GROUP'
-        layout.separator()
         from .panels import ADJUSTMENT_ICONS
-        layout.operator("bpsd.add_levels", text="Levels", icon=ADJUSTMENT_ICONS['levels'])
-        layout.operator("bpsd.add_curves", text="Curves", icon=ADJUSTMENT_ICONS['curves'])
-        layout.operator("bpsd.add_hue_saturation", text="Hue/Saturation", icon=ADJUSTMENT_ICONS['hue_saturation'])
-        layout.operator("bpsd.add_gradient_map", text="Gradient Map", icon=ADJUSTMENT_ICONS['gradient_map'])
-        layout.operator("bpsd.add_posterize", text="Posterize", icon=ADJUSTMENT_ICONS['posterize'])
+        split = layout.split()
+        col = split.column()
+        col.operator("bpsd.add_layer", text="Layer", icon='IMAGE_DATA').kind = 'LAYER'
+        col.operator("bpsd.add_layer", text="Group", icon='FILE_FOLDER').kind = 'GROUP'
+        col.separator()
+        col.label(text="Fill")
+        for kind, text in (('solid_color', "Solid Color"), ('gradient_fill', "Gradient")):
+            col.operator("bpsd.add_block_adjustment", text=text, icon=ADJUSTMENT_ICONS[kind]).kind = kind
+        col = split.column()
+        col.label(text="Adjustment")
+        col.operator("bpsd.add_block_adjustment", text="Brightness/Contrast",
+                     icon=ADJUSTMENT_ICONS['brightness_contrast']).kind = 'brightness_contrast'
+        col.operator("bpsd.add_levels", text="Levels", icon=ADJUSTMENT_ICONS['levels'])
+        col.operator("bpsd.add_curves", text="Curves", icon=ADJUSTMENT_ICONS['curves'])
+        col.operator("bpsd.add_block_adjustment", text="Exposure", icon=ADJUSTMENT_ICONS['exposure']).kind = 'exposure'
+        col.separator()
+        col.operator("bpsd.add_hue_saturation", text="Hue/Saturation", icon=ADJUSTMENT_ICONS['hue_saturation'])
+        for kind, text in (('color_balance', "Color Balance"), ('black_and_white', "Black & White")):
+            col.operator("bpsd.add_block_adjustment", text=text, icon=ADJUSTMENT_ICONS[kind]).kind = kind
+        col.separator()
+        col.operator("bpsd.add_block_adjustment", text="Invert", icon=ADJUSTMENT_ICONS['invert']).kind = 'invert'
+        col.operator("bpsd.add_posterize", text="Posterize", icon=ADJUSTMENT_ICONS['posterize'])
+        col.operator("bpsd.add_block_adjustment", text="Threshold", icon=ADJUSTMENT_ICONS['threshold']).kind = 'threshold'
+        col.operator("bpsd.add_gradient_map", text="Gradient Map", icon=ADJUSTMENT_ICONS['gradient_map'])
 
 
 class BPSD_MT_move_to_group(bpy.types.Menu):
@@ -645,6 +761,57 @@ class BPSD_OT_mask_button(bpy.types.Operator):
                                          is_mask=not (props.active_is_mask and not props.stencil_is_target))
 
 
+MASK_EDITS = [
+    ('INVERT', "Invert Mask", "Invert the layer mask: what it hid shows, what showed is hidden"),
+    ('TOGGLE', "Disable / Enable Mask", "Switch the layer mask off, or on again, keeping it"),
+    ('APPLY', "Apply Mask", "Multiply the layer's transparency by its mask, then delete the mask"),
+]
+
+
+class BPSD_OT_mask_edit(bpy.types.Operator):
+    bl_idname = "bpsd.mask_edit"
+    bl_label = "Layer Mask"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    action: bpy.props.EnumProperty(items=MASK_EDITS) # type: ignore
+
+    @classmethod
+    def description(cls, context, properties):
+        return next(m[2] for m in MASK_EDITS if m[0] == properties.action)
+
+    @classmethod
+    def poll(cls, context):
+        item = active_item(context.scene.bpsd_props)
+        return _connected(context) and item is not None and item.has_mask
+
+    def execute(self, context):
+        props = context.scene.bpsd_props
+        item = active_item(props)
+        layer_id, path = item.layer_id, item.path
+        if self.action == 'INVERT':
+            return structure_edit(self, context, "Invert Mask",
+                                  lambda p: psd_engine.invert_mask(p, layer_id, path), pixels=True)
+        if self.action == 'TOGGLE':
+            enabled = not item.mask_enabled
+            return structure_edit(self, context, "Disable Mask" if not enabled else "Enable Mask",
+                                  lambda p: psd_engine.set_mask_enabled(p, layer_id, path, enabled))
+        if item.layer_type != 'LAYER':
+            self.report({'ERROR'}, "Apply Mask: only a pixel layer's mask can be applied.")
+            return {'CANCELLED'}
+        w, h = props.psd_width, props.psd_height
+
+        def apply(psd_path):
+            color = psd_engine.read_layer(psd_path, path, w, h, False, layer_id)[0]
+            mask = psd_engine.read_layer(psd_path, path, w, h, True, layer_id)[0]
+            if color is None or mask is None:
+                raise RuntimeError("could not read the layer")
+            pixels = np.asarray(color, np.float32).reshape(-1, 4).copy()
+            pixels[:, 3] *= np.asarray(mask, np.float32).reshape(-1, 4)[:, 0]
+            pixels[:, 3] = np.round(pixels[:, 3] * 255.0) / 255.0       # written as bytes by truncation
+            return psd_engine.apply_mask(psd_path, layer_id, path, pixels)
+        return structure_edit(self, context, "Apply Mask", apply, select_mask=False, pixels=True)
+
+
 class BPSD_MT_layer_mask(bpy.types.Menu):
     bl_label = "Layer Mask"
 
@@ -654,15 +821,68 @@ class BPSD_MT_layer_mask(bpy.types.Menu):
         for mode, text, _ in MASK_MODES[:-1]:
             row = layout.row()
             if mode == 'ALPHA':
-                row.enabled = bool(item and item.layer_type in {'LAYER', 'SMART'})
+                row.enabled = bool(item and item.layer_type in {'LAYER', 'SMART', 'TEXT', 'SHAPE'})
             elif mode == 'CLIP':
                 row.enabled = bool(item and item.is_clipping_mask and item.clip_base_index >= 0)
             icon = {'REVEAL': 'MOD_MASK', 'HIDE': 'MOD_MASK', 'ALPHA': 'IMAGE_ALPHA', 'CLIP': 'TRACKING_FORWARDS'}[mode]
             row.operator("bpsd.layer_mask", text=text, icon=icon).mode = mode
         layout.separator()
+        has_mask = bool(item and item.has_mask)
+        col = layout.column()
+        col.enabled = has_mask
+        col.operator("bpsd.mask_edit", text="Invert Mask", icon='ARROW_LEFTRIGHT').action = 'INVERT'
+        disabled = has_mask and not item.mask_enabled
+        col.operator("bpsd.mask_edit", text="Enable Mask" if disabled else "Disable Mask",
+                     icon='HIDE_OFF' if disabled else 'HIDE_ON').action = 'TOGGLE'
+        row = col.row()
+        row.enabled = bool(item and item.layer_type == 'LAYER')
+        row.operator("bpsd.mask_edit", text="Apply Mask", icon='CHECKMARK').action = 'APPLY'
+        layout.separator()
         row = layout.row()
-        row.enabled = bool(item and item.has_mask)
+        row.enabled = has_mask
         row.operator("bpsd.layer_mask", text="Delete Mask", icon='TRASH').mode = 'DELETE'
+
+
+# --- Lock Transparency --------------------------------------------------------------------------------------------
+
+# Brushes whose Affect Alpha a locked layer switched off: brush name_full -> the value to put back
+_alpha_restore = {}
+
+
+def release_alpha_lock(restore=True):
+    """Put back the brushes' Affect Alpha (restore=False: forget them, after loading another file). Before saving,
+    so a .blend never keeps a brush with Affect Alpha off because of a lock."""
+    for name, value in list(_alpha_restore.items()):
+        other = next((b for b in bpy.data.brushes if b.name_full == name), None) if restore else None
+        if other is not None:
+            other.use_alpha = value
+    _alpha_restore.clear()
+
+
+def sync_alpha_lock(context):
+    """Lock Transparency while painting. Blender's brush has no such lock, but with its Affect Alpha off
+    (Brush.use_alpha) painting keeps the alpha as it is, which is the same. Switched off while the colour of a layer
+    with Lock Transparency is the paint target, put back as it was otherwise. Cheap: the selection, the lock and
+    the add-on's timer call it."""
+    scene = getattr(context, "scene", None)
+    props = getattr(scene, "bpsd_props", None) if scene is not None else None
+    if props is None:
+        return
+    item = active_item(props) if len(props.layer_list) else None
+    lock = bool(item is not None and item.lock_transparency and item.layer_type == 'LAYER'
+                and not props.active_is_mask and not props.stencil_is_target)
+    paint = scene.tool_settings.image_paint if scene.tool_settings else None
+    brush = paint.brush if paint is not None else None
+    if lock and brush is not None and brush.name_full not in _alpha_restore and brush.use_alpha:
+        _alpha_restore[brush.name_full] = True
+        brush.use_alpha = False
+    for name in list(_alpha_restore):
+        if lock and brush is not None and name == brush.name_full:
+            continue
+        other = next((b for b in bpy.data.brushes if b.name_full == name), None)
+        if other is not None:
+            other.use_alpha = _alpha_restore[name]
+        del _alpha_restore[name]
 
 
 # --- layer style ----------------------------------------------------------------------------------------------------
@@ -704,11 +924,93 @@ class BPSD_OT_toggle_effects_visible(bpy.types.Operator):
             p, item.layer_id, item.path, visible))
 
 
+EFFECT_KINDS = [(kind, layer_effects.EFFECT_LABELS[kind], "") for kind in layer_style.KINDS]
+
+EFFECT_ICONS = {"drop_shadow": 'MOD_SHRINKWRAP', "inner_shadow": 'MOD_SOLIDIFY', "outer_glow": 'LIGHT_SUN',
+                "inner_glow": 'LIGHT_POINT', "bevel_emboss": 'MOD_BEVEL', "stroke": 'MESH_CIRCLE'}
+
+
+def _present_effect_kinds(item):
+    effects = item.get_effects() or {} if item else {}
+    return {entry.get("kind") for entry in effects.get("listing") or effects.get("effects") or []}
+
+
+class BPSD_OT_add_effect(bpy.types.Operator):
+    bl_idname = "bpsd.add_effect"
+    bl_label = "Add Effect"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: bpy.props.EnumProperty(items=EFFECT_KINDS) # type: ignore
+
+    @classmethod
+    def description(cls, context, properties):
+        label = layer_effects.EFFECT_LABELS.get(properties.kind, "effect")
+        return f"Add a {label} with Photoshop's default settings to the layer's style"
+
+    @classmethod
+    def poll(cls, context):
+        return _connected(context) and active_item(context.scene.bpsd_props) is not None
+
+    def execute(self, context):
+        item = active_item(context.scene.bpsd_props)
+        if layer_style.KINDS[self.kind][1] is None and self.kind in _present_effect_kinds(item):
+            label = layer_effects.EFFECT_LABELS[self.kind]
+            self.report({'ERROR'}, f"'{item.name}' has a {label} already: Photoshop allows one")
+            return {'CANCELLED'}
+        return structure_edit(self, context, "Add Effect", lambda p: psd_engine.add_effect(
+            p, item.layer_id, item.path, self.kind), select_id=item.layer_id)
+
+
+class BPSD_OT_remove_effect(bpy.types.Operator):
+    bl_idname = "bpsd.remove_effect"
+    bl_label = "Remove Effect"
+    bl_description = "Remove this effect from the layer's style"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    key: bpy.props.StringProperty() # type: ignore
+    index: bpy.props.IntProperty() # type: ignore
+
+    @classmethod
+    def poll(cls, context):
+        return _connected(context) and active_item(context.scene.bpsd_props) is not None
+
+    def execute(self, context):
+        item = active_item(context.scene.bpsd_props)
+        return structure_edit(self, context, "Remove Effect", lambda p: psd_engine.remove_effect(
+            p, item.layer_id, item.path, self.key, self.index), select_id=item.layer_id)
+
+
+class BPSD_OT_clear_layer_style(bpy.types.Operator):
+    bl_idname = "bpsd.clear_layer_style"
+    bl_label = "Clear Layer Style"
+    bl_description = "Remove every effect of the layer's style"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        item = active_item(context.scene.bpsd_props)
+        return _connected(context) and item is not None and bool(item.effects)
+
+    def execute(self, context):
+        item = active_item(context.scene.bpsd_props)
+        return structure_edit(self, context, "Clear Layer Style", lambda p: psd_engine.clear_style(
+            p, item.layer_id, item.path), select_id=item.layer_id)
+
+
 class BPSD_MT_layer_style(bpy.types.Menu):
-    bl_label = "Layer Style"
+    bl_label = "Add Layer Effect"
 
     def draw(self, context):
-        self.layout.label(text="Adding effects: not yet (edit them under Layer Style)", icon='INFO')
+        layout = self.layout
+        item = active_item(context.scene.bpsd_props)
+        present = _present_effect_kinds(item)
+        for kind, label, _ in EFFECT_KINDS:
+            row = layout.row()
+            # Photoshop allows several shadows and strokes, one of each other kind
+            row.enabled = layer_style.KINDS[kind][1] is not None or kind not in present
+            row.operator("bpsd.add_effect", text=label, icon=EFFECT_ICONS[kind]).kind = kind
+        layout.separator()
+        layout.operator("bpsd.clear_layer_style", text="Clear Layer Style", icon='TRASH')
 
 
 # --- New PSD ----------------------------------------------------------------------------------------------------------
@@ -796,14 +1098,20 @@ classes = (
     BPSD_OT_delete_layer,
     BPSD_OT_group_layer,
     BPSD_OT_move_to_group,
+    BPSD_OT_duplicate_layer,
+    BPSD_OT_merge_down,
     BPSD_MT_add_layer,
     BPSD_MT_move_to_group,
     BPSD_OT_toggle_visibility,
     BPSD_OT_layer_mask,
     BPSD_OT_mask_button,
+    BPSD_OT_mask_edit,
     BPSD_MT_layer_mask,
     BPSD_OT_toggle_effect,
     BPSD_OT_toggle_effects_visible,
+    BPSD_OT_add_effect,
+    BPSD_OT_remove_effect,
+    BPSD_OT_clear_layer_style,
     BPSD_MT_layer_style,
     BPSD_OT_new_psd,
 )

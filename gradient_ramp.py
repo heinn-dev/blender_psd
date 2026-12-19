@@ -1,9 +1,13 @@
-"""The sidebar's color ramp for editing a gradient map's stops in RGB.
+"""The sidebar's color ramp for editing a gradient map's or gradient fill's stops in RGB.
 
-Blender draws color ramps only for ramps it owns, so the selected gradient map's stops are copied into the ramp
-of a hidden helper texture (fill) and edits to it come back through the depsgraph (on_depsgraph_update), written
-to the layer as stops with 50% midpoints. Blender ramps take at most 32 stops and have no midpoints, so a gradient
-with more stops, moved midpoints or Oklch curves is shown read only; the Oklch curve editor handles those.
+Blender draws color ramps only for ramps it owns, so the selected gradient's stops are copied into the ramp of a
+hidden helper texture (fill) and edits to it come back through the depsgraph (on_depsgraph_update), written to the
+layer as stops with 50% midpoints. Blender ramps take at most 32 stops and have no midpoints, so a gradient with
+more stops, moved midpoints or Oklch curves is shown read only; the Oklch curve editor handles gradient maps.
+
+A gradient fill's opacity stops are the ramp's alpha. Photoshop keeps colour and opacity stops apart and Blender's
+ramp doesn't, so the ramp gets an element wherever either has a stop (colour and opacity interpolated linearly
+there); edits come back as both, without the stops that only continue a straight line (the ones this added).
 
 Stops are sRGB in the PSD and scene linear in the ramp. Draw code can't change data, so the ramp is filled from a
 timer when draw finds it out of date.
@@ -43,14 +47,57 @@ def _to_srgb(c):
     return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
 
 
+DEFAULT_OPACITY = [[0.0, 0.5, 1.0], [1.0, 0.5, 1.0]]
+
+
+def _is_fill(item):
+    return item.adjustment_type == 'gradient_fill'
+
+
+def _at(stops, t):
+    """The values of [location, midpoint, values...] stops (sorted) at t, linearly between them."""
+    if t <= stops[0][0]:
+        return list(stops[0][2:])
+    for a, b in zip(stops, stops[1:]):
+        if t <= b[0]:
+            f = (t - a[0]) / (b[0] - a[0]) if b[0] > a[0] else 1.0
+            return [x + (y - x) * f for x, y in zip(a[2:], b[2:])]
+    return list(stops[-1][2:])
+
+
+def elements_of(gradient, with_alpha):
+    """(position, sRGB colour, alpha) of the ramp's elements for a gradient."""
+    stops = sorted(gradient.get("stops", []), key=lambda s: s[0])
+    if not with_alpha:
+        return [(float(s[0]), list(s[2:5]), 1.0) for s in stops]
+    opacity = sorted(gradient.get("opacity_stops") or DEFAULT_OPACITY, key=lambda s: s[0])
+    places = sorted({round(float(s[0]), 4) for s in stops} | {round(float(s[0]), 4) for s in opacity})
+    return [(t, _at(stops, t), _at(opacity, t)[0]) for t in places]
+
+
+def _simplified(stops, tolerance=0.5 / 255):
+    """Stops without the ones in between that only continue the straight line from their neighbours."""
+    out = list(stops)
+    i = 1
+    while i < len(out) - 1:
+        a, b, c = out[i - 1], out[i], out[i + 1]
+        f = (b[0] - a[0]) / (c[0] - a[0]) if c[0] > a[0] else 0.0
+        if all(abs(a[k] + (c[k] - a[k]) * f - b[k]) <= tolerance for k in range(2, len(b))):
+            del out[i]
+        else:
+            i += 1
+    return out
+
+
 def read_only_reason(props, item, gradient):
     """Why the ramp can't edit this gradient, or None."""
     stops = gradient.get("stops", [])
-    if gradient_editor.has_curve(props, item):
+    if not _is_fill(item) and gradient_editor.has_curve(props, item):
         return "Shaped with Oklch curves"
-    if len(stops) > MAX_STOPS:
-        return f"{len(stops)} stops (the ramp takes {MAX_STOPS})"
-    if any(abs(s[1] - 0.5) > 0.005 for s in stops):
+    count = len(elements_of(gradient, _is_fill(item)))
+    if count > MAX_STOPS:
+        return f"{count} stops (the ramp takes {MAX_STOPS})"
+    if any(abs(s[1] - 0.5) > 0.005 for s in stops + list(gradient.get("opacity_stops") or [])):
         return "Has moved midpoints"
     return None
 
@@ -60,7 +107,7 @@ def active_gradient_item(props):
     if not (0 <= index < len(props.layer_list)):
         return None
     item = props.layer_list[index]
-    return item if item.adjustment_type == 'gradient_map' else None
+    return item if item.adjustment_type in ('gradient_map', 'gradient_fill') else None
 
 
 def fill(props, item):
@@ -69,8 +116,8 @@ def fill(props, item):
     gradient = item.get_gradient()
     if gradient is None:
         return
-    stops = sorted(gradient.get("stops", []), key=lambda s: s[0])[:MAX_STOPS]
-    if len(stops) < 2:
+    elements_in = elements_of(gradient, _is_fill(item))[:MAX_STOPS]
+    if len(elements_in) < 2:
         return
     tex = _texture(create=True)
     _filling = True
@@ -81,12 +128,12 @@ def fill(props, item):
         elements = ramp.elements
         while len(elements) > 1:
             elements.remove(elements[-1])
-        rgb = _to_linear([s[2:5] for s in stops])
-        elements[0].position = stops[0][0]
-        elements[0].color = (*rgb[0], 1.0)
-        for stop, color in zip(stops[1:], rgb[1:]):
-            element = elements.new(stop[0])
-            element.color = (*color, 1.0)
+        rgb = _to_linear([e[1] for e in elements_in])
+        elements[0].position = elements_in[0][0]
+        elements[0].color = (*rgb[0], elements_in[0][2])
+        for (position, _, alpha), color in zip(elements_in[1:], rgb[1:]):
+            element = elements.new(position)
+            element.color = (*color, alpha)
         tex[SOURCE_KEY] = _source_key(props, item)
     finally:
         _filling = False
@@ -96,6 +143,26 @@ def ramp_stops(tex):
     elements = sorted(tex.color_ramp.elements, key=lambda e: e.position)
     rgb = _to_srgb([tuple(e.color)[:3] for e in elements])
     return [[float(e.position), 0.5, *map(float, c)] for e, c in zip(elements, rgb)]
+
+
+def ramp_fill_stops(tex):
+    """(colour stops, opacity stops) of the ramp for a gradient fill."""
+    elements = sorted(tex.color_ramp.elements, key=lambda e: e.position)
+    rgb = _to_srgb([tuple(e.color)[:3] for e in elements])
+    stops = [[float(e.position), 0.5, *map(float, c)] for e, c in zip(elements, rgb)]
+    opacity = [[float(e.position), 0.5, float(e.color[3])] for e in elements]
+    return _simplified(stops), _simplified(opacity)
+
+
+def _ramp_matches(tex, gradient):
+    """Whether the ramp still shows the fill's gradient (fill() wrote it, nothing was edited since)."""
+    elements = sorted(tex.color_ramp.elements, key=lambda e: e.position)
+    expected = elements_of(gradient, True)
+    if len(elements) != len(expected):
+        return False
+    rgb = _to_srgb([tuple(e.color)[:3] for e in elements])
+    return all(abs(e.position - x[0]) < 1e-4 and abs(e.color[3] - x[2]) < 1e-3
+               and all(abs(a - b) < 1e-3 for a, b in zip(c, x[1])) for e, c, x in zip(elements, rgb, expected))
 
 
 def _fill_later(scene_name):
@@ -150,10 +217,23 @@ def on_depsgraph_update(scene, depsgraph):
     gradient = item.get_gradient()
     if gradient is None or read_only_reason(props, item, gradient) is not None:
         return
-    stops = ramp_stops(tex)
-    if len(stops) < 2 or gradient_editor.stops_match(stops, gradient.get("stops")):
-        return
-    gradient = dict(gradient, stops=stops)
+    if _is_fill(item):
+        if _ramp_matches(tex, gradient):
+            return
+        stops, opacity = ramp_fill_stops(tex)
+        if len(stops) < 2 or len(opacity) < 2:
+            return
+        old_opacity = sorted(gradient.get("opacity_stops") or DEFAULT_OPACITY, key=lambda s: s[0])
+        if gradient_editor.stops_match(stops, sorted(gradient.get("stops", []), key=lambda s: s[0])) and \
+                len(opacity) == len(old_opacity) and all(abs(a[0] - b[0]) < 1e-3 and abs(a[2] - b[2]) < 1.5 / 255
+                                                         for a, b in zip(opacity, old_opacity)):
+            return
+        gradient = dict(gradient, stops=stops, opacity_stops=opacity)
+    else:
+        stops = ramp_stops(tex)
+        if len(stops) < 2 or gradient_editor.stops_match(stops, gradient.get("stops")):
+            return
+        gradient = dict(gradient, stops=stops)
     item.set_gradient(gradient)
     tex[SOURCE_KEY] = _source_key(props, item)       # the ramp already shows it
 

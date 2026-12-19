@@ -34,12 +34,7 @@ class BPSD_OT_qb_brush_falloff(bpy.types.Operator):
             brush = context.tool_settings.sculpt.brush
 
         if brush:
-            if bpy.app.version < (5, 0, 0):
-                if hasattr(brush, "curve_preset"):
-                    brush.curve_preset = self.falloff_mode
-            else:
-                 if hasattr(brush, "curve_distance_falloff_preset"):
-                     brush.curve_distance_falloff_preset = self.falloff_mode
+            brush.curve_distance_falloff_preset = self.falloff_mode
 
         return {'FINISHED'}
 

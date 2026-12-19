@@ -82,11 +82,7 @@ class BPSD_PT_quick_brushes(bpy.types.Panel):
             brush = context.tool_settings.image_paint.brush
             if not brush: continue
 
-            if bpy.app.version < (5, 0, 0):
-                is_active = (getattr(brush, "curve_preset", "") == f_key)
-            else:
-                # Blender 5.0+
-                is_active = (getattr(brush, "curve_distance_falloff_preset", "") == f_key)
+            is_active = brush.curve_distance_falloff_preset == f_key
 
             op = row.operator("bpsd.qb_brush_falloff", text='', icon=data[1], depress=is_active)
             op.falloff_mode = f_key

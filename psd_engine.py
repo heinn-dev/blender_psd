@@ -11,6 +11,8 @@ import photoshopapi as psapi
 
 from . import layer_xmp
 from . import layer_effects
+from . import adjust_math
+from . import layer_style
 
 # Returned in place of pixels when a layer's source data still matches the
 # digest the caller already has, so it can skip the upload and the repack.
@@ -33,6 +35,21 @@ _CURVES_LAYERS = _layer_classes("CurvesLayer")
 _GRADIENT_MAP_LAYERS = _layer_classes("GradientMapLayer")
 _POSTERIZE_LAYERS = _layer_classes("PosterizeLayer")
 _LEVELS_LAYERS = _layer_classes("LevelsLayer")
+_TEXT_LAYERS = _layer_classes("TextLayer")
+_IMAGE_LAYERS = _layer_classes("ImageLayer")
+
+# Layers photoshopapi doesn't render the pixels of (text, vector shapes): drawn read only from the pixels Photoshop
+# stored with them, which are its own render and stay right without Photoshop
+STORED_PIXEL_TYPES = ("TEXT", "SHAPE")
+# lspf bits (fork 0.9.9 lock_flags)
+LOCK_TRANSPARENCY = 0x1
+
+# New layers' names, as Photoshop names them
+BLOCK_ADJUSTMENT_NAMES = {
+    'invert': "Invert", 'threshold': "Threshold", 'brightness_contrast': "Brightness/Contrast",
+    'exposure': "Exposure", 'color_balance': "Color Balance", 'black_and_white': "Black & White",
+    'solid_color': "Color Fill", 'gradient_fill': "Gradient Fill",
+}
 
 # One channel's levels: [input black, input white, output black, output white, gamma], 0-255 whatever the bit depth
 DEFAULT_LEVELS_RECORD = [0, 255, 0, 255, 1.0]
@@ -378,6 +395,69 @@ def add_curves(psd_path, settings=None, layer_name="Curves", above_layer_id=0, a
     return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
 
 
+def _blocks(layer, kind):
+    """{key: bytes} of the tagged blocks holding a block adjustment's settings (adjust_math.BLOCK_KEYS)."""
+    keys = [adjust_math.BLOCK_KEYS[kind]] + (['CgEd'] if kind == 'brightness_contrast' else [])
+    blocks = {}
+    for key in keys:
+        data = layer.tagged_block(key) if hasattr(layer, "tagged_block") else None
+        if data is not None:
+            blocks[key] = bytes(data)
+    return blocks
+
+
+def _fill_bounds(layer):
+    """[x0, y0, x1, y1] a fill layer aligned with its layer is laid out in: its mask's rectangle when the mask hides
+    what's outside it (a fill made over a selection), else None (the canvas)."""
+    try:
+        if not layer.has_mask() or int(getattr(layer, "mask_default_color", 255)) != 0:
+            return None
+        w, h = layer.mask_width, layer.mask_height          # methods in photoshopapi's binding
+        w, h = int(w() if callable(w) else w), int(h() if callable(h) else h)
+        if w <= 0 or h <= 0:
+            return None
+        cx, cy = layer.mask_position.x, layer.mask_position.y
+        return [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2]
+    except Exception:
+        return None
+
+
+def write_adjustment(layer, kind, settings):
+    """Write a block adjustment's or fill's settings (adjust_math's format) to its layer's tagged blocks. Its other
+    descriptor values are kept. A fill's stored pixels are left as they are: Photoshop draws fills anew from their
+    settings when it opens the file."""
+    if not hasattr(layer, "set_tagged_block"):
+        raise RuntimeError("this photoshopapi version can't write these settings (needs 0.9.9)")
+    for key, data in adjust_math.encode(kind, settings, _blocks(layer, kind)).items():
+        if data is None:
+            if layer.tagged_block(key) is not None:
+                layer.remove_tagged_block(key)
+        else:
+            layer.set_tagged_block(key, data)
+
+
+def add_block_adjustment(psd_path, kind, settings=None, layer_name="", above_layer_id=0, above_layer_path=""):
+    """Add an Invert, Threshold, Brightness/Contrast, Exposure, Color Balance or Black & White adjustment or a Solid
+    Color or Gradient Fill layer (Photoshop's defaults unless settings are given), see _new_adjustment."""
+    if kind not in adjust_math.BLOCK_KEYS:
+        raise ValueError(f"Unknown adjustment '{kind}'")
+    settings = settings if settings is not None else adjust_math.defaults(kind)
+
+    def make(bits):
+        blocks = adjust_math.encode(kind, settings)
+        key = adjust_math.BLOCK_KEYS[kind]
+        layer_class = getattr(psapi, f"AdjustmentLayer_{bits}")
+        try:
+            layer = layer_class(key, blocks[key], layer_name=layer_name or BLOCK_ADJUSTMENT_NAMES[kind])
+        except TypeError as e:          # before the fork's 0.9.9 adjustment layers could only be read
+            raise RuntimeError("this photoshopapi version can't create these layers (needs 0.9.9)") from e
+        for other, data in blocks.items():
+            if other != key and data is not None:
+                layer.set_tagged_block(other, data)
+        return layer
+    return _new_adjustment(psd_path, make, above_layer_id, above_layer_path)
+
+
 def _adjustment_info(layer):
     """(adjustment type name, decoded settings or None) of an adjustment layer."""
     kind = str(getattr(layer, 'adjustment_type', '')).rpartition('.')[2]
@@ -391,7 +471,42 @@ def _adjustment_info(layer):
         return kind, {"levels": int(layer.levels)}
     if isinstance(layer, _LEVELS_LAYERS):
         return kind, _levels_settings(layer)
+    if kind in adjust_math.BLOCK_KEYS:
+        settings = adjust_math.decode(kind, _blocks(layer, kind))
+        if settings is not None and kind == 'gradient_fill':
+            settings["layer_bounds"] = _fill_bounds(layer)       # derived: not written back
+        return kind, settings
     return kind, None
+
+
+def _pixel_layer_type(layer):
+    """LAYER for image layers, TEXT or SHAPE (read only, see STORED_PIXEL_TYPES) for the rest."""
+    if isinstance(layer, _TEXT_LAYERS):
+        return "TEXT"
+    if isinstance(layer, _IMAGE_LAYERS) or not hasattr(layer, "stored_image_data"):
+        return "LAYER"
+    return "SHAPE"          # vector shapes (vscg/vsms blocks) and anything else photoshopapi keeps unparsed
+
+
+_VECTOR_MASK_KEYS = ("vmsk", "vsms")
+_FILL_KEYS = ("SoCo", "GdFl", "PtFl")
+
+
+def _is_shape_fill(layer):
+    """A fill layer cut out by a vector mask, as Photoshop's shape tools make them: drawn from the pixels Photoshop
+    stored (a SHAPE), as the add-on doesn't draw vector masks."""
+    try:
+        return (any(layer.tagged_block(k) is not None for k in _VECTOR_MASK_KEYS)
+                and any(layer.tagged_block(k) is not None for k in _FILL_KEYS))
+    except Exception:
+        return False
+
+
+def _has_stored_pixels(layer):
+    try:
+        return any(a.size for a in layer.stored_image_data().values())
+    except Exception:
+        return False
 
 
 def _gradient_curve(layer):
@@ -519,25 +634,27 @@ def _structure(layered_file, reuse=None):
                 layer_type = "GROUP"
                 is_group = True
             case psapi.AdjustmentLayer_8bit():
-                layer_type = "ADJUSTMENT"
+                layer_type = "SHAPE" if _is_shape_fill(layer) else "ADJUSTMENT"
             case psapi.SmartObjectLayer_8bit():
                 layer_type = "SMART"
             case psapi.Layer_8bit():
-                layer_type = "LAYER"
+                layer_type = _pixel_layer_type(layer)
             case _:
                 layer_type = "UNKNOWN"
 
         prior = reuse.get(layer.layer_id) if reuse and layer.layer_id > 0 else None
-        if prior is not None and prior["layer_type"] == layer_type:
+        if prior is not None and prior["layer_type"] == layer_type and "stored_pixels" in prior:
             effects = copy.deepcopy(prior["effects"])
             adjustment_type, adjustment_data = prior["adjustment_type"], prior["adjustment_data"]
             gradient_curve = copy.deepcopy(prior["gradient_curve"])
+            stored_pixels = prior["stored_pixels"]
         else:
             effects = layer_effects.read(layer)
             if layer_type == "ADJUSTMENT":
                 adjustment_type, adjustment_data = _adjustment_info(layer)
                 if isinstance(layer, _GRADIENT_MAP_LAYERS):
                     gradient_curve = _gradient_curve(layer)
+            stored_pixels = _has_stored_pixels(layer) if layer_type in STORED_PIXEL_TYPES else True
 
         has_mask = layer.has_mask()
 
@@ -564,6 +681,9 @@ def _structure(layered_file, reuse=None):
             "adjustment_type": adjustment_type,
             "adjustment_data": adjustment_data,
             "gradient_curve": gradient_curve,
+            # Text and shape layers without the pixels Photoshop renders for them are drawn transparent
+            "stored_pixels": stored_pixels,
+            "lock_flags": int(getattr(layer, "lock_flags", 0)),
             # Photoshop's open / closed state of a group in the Layers panel
             "is_collapsed": bool(is_group and getattr(layer, "is_collapsed", False)),
             "children": []
@@ -778,7 +898,8 @@ def _read_layer_internal(layered_file, layer_path, target_w, target_h, fetch_mas
     # --- COLOR PATH ---
     else:
         try:
-            planar_data = layer.get_image_data()
+            # Text and shape layers: the pixels Photoshop stored, see STORED_PIXEL_TYPES
+            planar_data = layer.get_image_data() if hasattr(layer, "get_image_data") else layer.stored_image_data()
         except ValueError as e:
             # A masked layer whose pixels were cleared: Photoshop writes empty
             # pixel channels, and photoshopapi sizes them from the mask's bounds
@@ -1001,7 +1122,7 @@ def _write_color_channels(layer, pixels, canvas_w, canvas_h):
         print(f"BPSD Write Union Error: {e}")
         return False
 
-def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None, posterize=None, levels=None, visible=None, hue_saturation=None, curves=None, effects=None):
+def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, canvas_h, is_mask, layer_id=0, blend_mode=None, opacity=None, gradient=None, gradient_curve=None, posterize=None, levels=None, visible=None, hue_saturation=None, curves=None, effects=None, adjustment=None, lock_transparency=None):
     layer = get_layer(layered_file, layer_id, layer_path)
     if not layer:
         print(f"Can't save {layer_path} (ID: {layer_id}) ?")
@@ -1009,6 +1130,22 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
 
     if visible is not None:
         layer.is_visible = bool(visible)
+
+    if lock_transparency is not None:
+        if not hasattr(layer, "lock_flags"):
+            raise ValueError("this photoshopapi version can't lock layers (needs 0.9.9)")
+        flags = int(layer.lock_flags)
+        layer.lock_flags = (flags | LOCK_TRANSPARENCY) if lock_transparency else (flags & ~LOCK_TRANSPARENCY)
+
+    if adjustment is not None:
+        # (kind, settings) of an Invert ... Gradient Fill layer, see adjust_math
+        kind, settings = adjustment
+        if str(getattr(layer, 'adjustment_type', '')).rpartition('.')[2] != kind:
+            raise ValueError(f"Can't write {kind} settings to '{layer.name}', it is not a {kind} layer")
+        try:
+            write_adjustment(layer, kind, settings)
+        except Exception as e:
+            raise ValueError(f"Could not write the settings of '{layer.name}': {e}") from e
 
     if gradient is not None:
         # Raised, not returned, so write_all_layers abandons the whole batch and the edit stays unsaved
@@ -1096,8 +1233,8 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
         target_val = mode_map.get(blend_mode, BM.normal)
         layer.blend_mode = target_val
 
-    # if opacity is not None:
-        # layer.opacity = int(opacity * 255)
+    if opacity is not None:
+        layer.opacity = min(max(float(opacity), 0.0), 1.0)
 
     if blender_pixels is not None:
         pixels = _prepare_blender_pixels(blender_pixels, canvas_w, canvas_h)
@@ -1159,7 +1296,9 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
                                    visible=data.get('visible'),
                                    hue_saturation=data.get('hue_saturation'),
                                    curves=data.get('curves'),
-                                   effects=data.get('effects')):
+                                   effects=data.get('effects'),
+                                   adjustment=data.get('adjustment'),
+                                   lock_transparency=data.get('lock_transparency')):
                 count += 1
 
         if count > 0:
@@ -1502,6 +1641,54 @@ def move_to_group(psd_path, layer_id, layer_path, group_id=0, group_path=""):
     return bool(_edit(psd_path, change))
 
 
+def duplicate_layer(psd_path, layer_id, layer_path):
+    """Photoshop's Duplicate Layer: a copy named "<name> copy" right above the layer (a group with all it holds),
+    with new ids. Returns the copy's id."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        # A second read of the file is a copy of every layer, independent of the one being edited
+        duplicate, _, _ = _require(psapi.LayeredFile.read(psd_path), layer_id, layer_path)
+        next_id = next_layer_id(layered_file)
+        for item in _iter_layers([duplicate]):
+            item.layer_id = next_id
+            next_id += 1
+        duplicate.name = f"{layer.name} copy"
+        layered_file.insert_layer_above(duplicate, layer)
+        return duplicate.layer_id
+    return _edit(psd_path, change)
+
+
+def merge_down(psd_path, upper_id, upper_path, lower_id, lower_path, pixels):
+    """Photoshop's Merge Down once Blender has drawn the result: pixels (canvas sized float RGBA, Blender's row
+    order) become the lower layer's, which keeps its name, blend mode, fill, mask and style and goes to 100%
+    opacity (it was drawn in), and the upper layer is deleted. Returns the lower layer's id."""
+    def change(layered_file):
+        upper, _, _ = _require(layered_file, upper_id, upper_path)
+        lower, _, _ = _require(layered_file, lower_id, lower_path)
+        w, h = layered_file.width, layered_file.height
+        if not _write_color_channels(lower, _prepare_blender_pixels(pixels, w, h), w, h):
+            raise RuntimeError(f"could not write the pixels of '{lower.name}'")
+        lower.opacity = 1.0
+        layered_file.remove_layer(upper)
+        return lower.layer_id
+    return _edit(psd_path, change)
+
+
+def apply_mask(psd_path, layer_id, layer_path, pixels):
+    """Photoshop's Apply Layer Mask once Blender has multiplied it into the layer: pixels (canvas sized float RGBA,
+    Blender's row order) replace the layer's and its mask is deleted."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        if not hasattr(layer, "remove_mask"):
+            raise RuntimeError("this photoshopapi version can't delete masks (needs 0.9.7)")
+        w, h = layered_file.width, layered_file.height
+        if not _write_color_channels(layer, _prepare_blender_pixels(pixels, w, h), w, h):
+            raise RuntimeError(f"could not write the pixels of '{layer.name}'")
+        layer.remove_mask()
+        return True
+    return _edit(psd_path, change)
+
+
 def set_layer_mask(psd_path, layer_id, layer_path, mask, default_color=255):
     """Give a layer a pixel mask: mask is a canvas sized 0-1 array, top row first. None deletes the mask.
     default_color is the mask's value outside its pixels, 0-255."""
@@ -1522,6 +1709,34 @@ def set_layer_mask(psd_path, layer_id, layer_path, mask, default_color=255):
     return _edit(psd_path, change)
 
 
+def invert_mask(psd_path, layer_id, layer_path):
+    """Photoshop's Invert on a layer mask: its pixels and the value it has outside them."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        if not layer.has_mask():
+            raise LookupError(f"'{layer.name}' has no layer mask")
+        _, white = _depth(bits_of(layered_file))
+        data = layer.mask
+        if data is not None and data.size > 0:
+            position = layer.mask_position
+            layer.mask = (white - data).astype(data.dtype)
+            layer.mask_position = position
+        layer.mask_default_color = 255 - int(layer.mask_default_color)
+        return True
+    return _edit(psd_path, change)
+
+
+def set_mask_enabled(psd_path, layer_id, layer_path, enabled):
+    """Switch a layer mask off (Photoshop's Disable Layer Mask) or on again."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        if not layer.has_mask():
+            raise LookupError(f"'{layer.name}' has no layer mask")
+        layer.mask_disabled = not enabled
+        return True
+    return _edit(psd_path, change)
+
+
 def set_effect_enabled(psd_path, layer_id, layer_path, key, index, enabled):
     """Switch one effect of a layer's style on or off. key and index as layer_effects.decode lists them."""
     def change(layered_file):
@@ -1533,6 +1748,52 @@ def set_effect_enabled(psd_path, layer_id, layer_path, key, index, enabled):
             done.append(layer.set_effect_enabled(_MULTI_EFFECT_KEYS[key], 0, bool(enabled)))
         if not any(done):
             raise LookupError(f"'{layer.name}' has no effect '{key}'")
+        return True
+    return _edit(psd_path, change, reuse=False)
+
+
+def _style_blocks(layer):
+    """{key: bytes} of a layer's style blocks (layer_style.BLOCK_KEYS)."""
+    if not hasattr(layer, "tagged_block"):
+        raise RuntimeError("this photoshopapi version can't add or remove effects (needs 0.9.9)")
+    return {key: bytes(data) for key in layer_style.BLOCK_KEYS if (data := layer.tagged_block(key)) is not None}
+
+
+def _set_blocks(layer, blocks):
+    for key, data in blocks.items():
+        if data is None:
+            layer.remove_tagged_block(key)
+        else:
+            layer.set_tagged_block(key, data)
+
+
+def add_effect(psd_path, layer_id, layer_path, kind):
+    """Add an effect (one of layer_style.KINDS) with Photoshop's default settings to a layer's style, after the
+    effects it has; a layer without a style gets one."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        _set_blocks(layer, layer_style.add(_style_blocks(layer), kind))
+        return True
+    return _edit(psd_path, change, reuse=False)
+
+
+def remove_effect(psd_path, layer_id, layer_path, key, index):
+    """Take one effect out of a layer's style (key and index as layer_effects.decode lists them), the whole style
+    when it was the last."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        _set_blocks(layer, layer_style.remove(_style_blocks(layer), key, index))
+        return True
+    return _edit(psd_path, change, reuse=False)
+
+
+def clear_style(psd_path, layer_id, layer_path):
+    """Remove a layer's whole style (Photoshop's Clear Layer Style)."""
+    def change(layered_file):
+        layer, _, _ = _require(layered_file, layer_id, layer_path)
+        if not _style_blocks(layer):
+            return None
+        _set_blocks(layer, layer_style.clear())
         return True
     return _edit(psd_path, change, reuse=False)
 

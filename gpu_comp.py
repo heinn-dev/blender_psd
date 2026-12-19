@@ -46,7 +46,7 @@ import bpy
 import numpy as np
 from bpy.app.handlers import persistent
 
-from . import node_ops, ui_ops, sync_prefs
+from . import adjust_math, node_ops, ui_ops, sync_prefs
 
 try:
     import gpu
@@ -74,8 +74,9 @@ CHANNELS = "RGBA"
 ZERO = (0.0, 0.0, 0.0, 0.0)
 
 OP_UNIT, OP_CLIP, OP_CONTENT, OP_FADE, OP_OUTPUT, OP_UNPREMUL, OP_OPAQUE, OP_KEEP_ALPHA = range(8)
-SRC_IMAGE, SRC_TEX, SRC_SOLID, SRC_ADJUST, SRC_IMAGE8 = range(5)
-ADJ_NONE, ADJ_CURVES, ADJ_GRADIENT, ADJ_POSTERIZE, ADJ_HUE_SAT, ADJ_COLORIZE, ADJ_LEVELS = range(7)
+SRC_IMAGE, SRC_TEX, SRC_SOLID, SRC_ADJUST, SRC_IMAGE8, SRC_GRADIENT = range(6)
+(ADJ_NONE, ADJ_CURVES, ADJ_GRADIENT, ADJ_POSTERIZE, ADJ_HUE_SAT, ADJ_COLORIZE, ADJ_LEVELS, ADJ_INVERT, ADJ_THRESHOLD,
+ ADJ_EXPOSURE, ADJ_BW) = range(11)
 
 
 # --- when -------------------------------------------------------------------------------------------------------
@@ -210,24 +211,31 @@ class _Planner:
         self.layout = layout
         self.path = props.active_psd_path
 
-    def adjust(self, item):
-        settings = node_ops.adjustment_settings(item)
+    def previewed(self, item, settings):
         preview = _previews.get((self.path, item.layer_id))
         if preview is not None:
             if preview[0] == item.adjustment_data:
-                settings = preview[1]
-            else:
-                del _previews[(self.path, item.layer_id)]
-        return {"adj": {"kind": item.adjustment_type, "s": settings}}
+                return preview[1]
+            del _previews[(self.path, item.layer_id)]
+        return settings
+
+    def adjust(self, item):
+        return {"adj": {"kind": item.adjustment_type, "s": self.previewed(item, node_ops.adjustment_settings(item))}}
 
     def content(self, index, item):
-        """A unit's or clip's own pixels: an image, a solid colour, an adjustment or a group's isolated stack. None
-        if empty."""
+        """A unit's or clip's own pixels: an image, a solid colour, a gradient fill, an adjustment or a group's
+        isolated stack. None if empty."""
         if item.layer_type == 'GROUP':
             units = self.stack(index)
             return {"stack": units} if units else None
         if node_ops.is_live_adjustment(item):
             return self.adjust(item)
+        fill = node_ops.fill_settings(item)
+        if fill is not None:
+            fill = self.previewed(item, fill)
+            if item.adjustment_type == 'solid_color':
+                return {"solid": [*(float(c) for c in fill.get("color", (0.0, 0.0, 0.0))[:3]), 1.0]}
+            return {"fill": {"s": fill, "w": int(self.props.psd_width), "h": int(self.props.psd_height)}}
         return _image_source(self.props, index, item)
 
     def fx(self, item):
@@ -288,6 +296,52 @@ class _Planner:
                 "fill": float(node_ops.fill_opacity(item)), "fade": float(node_ops.effective_opacity(item)),
                 "mode": _mode(node_ops.unit_blend_mode(item))}
 
+    def unit(self, index, item, clips):
+        """The unit of a layer with the layers clipped to it ((index, item) pairs), None if it draws nothing."""
+        if node_ops.is_drawn_empty(item):
+            return None                     # clipped layers included: nothing to clip to
+        fx = self.fx(item)
+        if not _shown(item, fx):
+            return None
+        k = node_ops.effective_opacity(item) * node_ops.fill_opacity(item)
+        mask = _mask_name(self.props, index, item)
+        if not node_ops.is_isolated(item, bool(clips)):
+            inner = self.stack(index)
+            if fx is not None and fx["shape"] is not None:
+                return {"t": "pass", "stack": inner, "mask": mask, "k": k, "fx": fx}
+            return {"t": "pass", "stack": inner, "mask": mask, "k": k} if inner else None
+        src = self.content(index, item)
+        if src is None:
+            return None
+        unit = {"t": "unit", "src": src, "mask": mask, "k": k, "mode": _mode(node_ops.unit_blend_mode(item)),
+                "clips": []}
+        if "adj" in src:
+            unit["adj"] = True
+        if fx is not None:
+            unit["fx"] = fx
+        for clip_index, clip in clips:
+            c = self.clip(clip_index, clip)
+            if c is not None:
+                unit["clips"].append(c)
+        return unit
+
+    def clip(self, index, item):
+        """A clipped layer's part of its base's unit, None if it draws nothing."""
+        if node_ops.is_drawn_empty(item):
+            return None
+        fx = self.fx(item)
+        if not _shown(item, fx):
+            return None
+        src = self.content(index, item)
+        if src is None:
+            return None
+        c = {"src": src, "mask": _mask_name(self.props, index, item),
+             "k": node_ops.effective_opacity(item) * node_ops.fill_opacity(item),
+             "mode": _mode(node_ops.unit_blend_mode(item))}
+        if fx is not None:
+            c["fx"] = fx
+        return c
+
     def stack(self, parent_index):
         """The units of parent_index's children, bottom up."""
         layers = self.props.layer_list
@@ -299,41 +353,9 @@ class _Planner:
                 units.append((index, item, []))
         out = []
         for index, item, clips in units:
-            fx = self.fx(item)
-            if not _shown(item, fx):
-                continue
-            k = node_ops.effective_opacity(item) * node_ops.fill_opacity(item)
-            mask = _mask_name(self.props, index, item)
-            if not node_ops.is_isolated(item, bool(clips)):
-                inner = self.stack(index)
-                if fx is not None and fx["shape"] is not None:
-                    out.append({"t": "pass", "stack": inner, "mask": mask, "k": k, "fx": fx})
-                elif inner:
-                    out.append({"t": "pass", "stack": inner, "mask": mask, "k": k})
-                continue
-            src = self.content(index, item)
-            if src is None:
-                continue
-            unit = {"t": "unit", "src": src, "mask": mask, "k": k, "mode": _mode(node_ops.unit_blend_mode(item)),
-                    "clips": []}
-            if "adj" in src:
-                unit["adj"] = True
-            if fx is not None:
-                unit["fx"] = fx
-            for clip_index, clip in clips:
-                c_fx = self.fx(clip)
-                if not _shown(clip, c_fx):
-                    continue
-                c_src = self.content(clip_index, clip)
-                if c_src is None:
-                    continue
-                c = {"src": c_src, "mask": _mask_name(self.props, clip_index, clip),
-                     "k": node_ops.effective_opacity(clip) * node_ops.fill_opacity(clip),
-                     "mode": _mode(node_ops.unit_blend_mode(clip))}
-                if c_fx is not None:
-                    c["fx"] = c_fx
-                unit["clips"].append(c)
-            out.append(unit)
+            unit = self.unit(index, item, clips)
+            if unit is not None:
+                out.append(unit)
         return out
 
 
@@ -350,6 +372,49 @@ def plan(props, layout=None):
         if ng.get(fx_preview.ASSIGN_KEY) != assign:
             ng[fx_preview.ASSIGN_KEY] = assign
     return {"w": int(props.psd_width), "h": int(props.psd_height), "stack": _Planner(props, layout).stack(-1)}
+
+
+def merged_pixels(props, lower_index, upper_index):
+    """Photoshop's Merge Down of the layer at upper_index into the pixel layer at lower_index (right under it),
+    drawn here: the lower layer's own pixels at its opacity times its fill (its blend mode, mask and style it keeps,
+    so they're left out), and over them the upper layer as it shows, with its mask, blend mode and effects - or
+    clipped to them when it is clipped to the lower layer. Canvas sized straight sRGB float RGBA in Blender's row
+    order, or None when the GPU can't draw."""
+    if not can_run():
+        return None
+    from . import fx_preview
+    planner = _Planner(props, fx_preview.prepare(props, set()))
+    lower, upper = props.layer_list[lower_index], props.layer_list[upper_index]
+    base = {"t": "unit", "src": _image_source(props, lower_index, lower), "mask": None,
+            "k": float(lower.opacity * node_ops.fill_opacity(lower)), "mode": _mode('NORMAL'), "clips": []}
+    units = [base]
+    if upper.is_clipping_mask and upper.clip_base_index == lower_index:
+        clip = planner.clip(upper_index, upper)
+        if clip is not None:
+            base["clips"].append(clip)
+    else:
+        unit = planner.unit(upper_index, upper, [])
+        if unit is not None:
+            units.append(unit)
+    w, h = int(props.psd_width), int(props.psd_height)
+    r = _Run(w, h)
+    saved = (gpu.state.blend_get(), gpu.state.depth_test_get(), gpu.state.depth_mask_get())
+    gpu.state.blend_set('NONE')
+    gpu.state.depth_test_set('NONE')
+    gpu.state.depth_mask_set(False)
+    try:
+        result = r.stack(units, None)
+        if result is None:
+            return np.zeros(w * h * 4, np.float32)
+        buf = result.read()
+        buf.dimensions = w * h * 4
+        pixels = np.frombuffer(buf, dtype=np.float32).copy()
+        _pool.give(result)
+        return pixels
+    finally:
+        gpu.state.blend_set(saved[0])
+        gpu.state.depth_test_set(saved[1])
+        gpu.state.depth_mask_set(saved[2])
 
 
 def _walk(node, keys):
@@ -410,6 +475,29 @@ def _adjust_data(adj):
         return data, ADJ_GRADIENT
     if kind == "posterize":
         return np.array([[float(s.get("levels", 4)), 0.0, 0.0, 0.0]], np.float32), ADJ_POSTERIZE
+    if kind == "invert":
+        return None, ADJ_INVERT
+    if kind == "threshold":
+        return np.array([[float(s.get("level", 128)), 0.0, 0.0, 0.0]], np.float32), ADJ_THRESHOLD
+    if kind == "exposure":
+        return np.array([[float(s.get("exposure", 0.0)), float(s.get("offset", 0.0)),
+                          max(float(s.get("gamma", 1.0)), 0.01), 0.0]], np.float32), ADJ_EXPOSURE
+    if kind == "color_balance":
+        # A Levels record per channel (adjust_math.color_balance_levels), evaluated exactly as Levels
+        return _adjust_data({"kind": "levels", "s": adjust_math.color_balance_levels(s)})
+    if kind == "brightness_contrast":
+        xs = np.linspace(0.0, 1.0, LUT_SIZE)
+        ys = adjust_math.brightness_contrast_curve(s)(xs)
+        if np.abs(ys - xs).max() < 1e-6:
+            return None, ADJ_NONE
+        data = np.ones((LUT_SIZE, 4), np.float32)
+        data[:, :3] = ys[:, None]
+        return data, ADJ_CURVES
+    if kind == "black_and_white":
+        w = [float(v) / 100.0 for v in s.get("weights", adjust_math.DEFAULTS['black_and_white']["weights"])]
+        tint = [float(c) for c in s.get("tint_color", (0.0, 0.0, 0.0))[:3]]
+        return np.array([w[0:4], [w[4], w[5], 1.0 if s.get("tint") else 0.0, 0.0], [*tint, 0.0]],
+                        np.float32), ADJ_BW
     if kind == "hue_saturation":
         if s.get("colorize"):
             h, sat, light = s["colorization"]
@@ -425,7 +513,33 @@ def _adjust_data(adj):
     return None, ADJ_NONE
 
 
+def _fill_data(fill):
+    """A gradient fill's table: LUT_SIZE entries of straight, sRGB-encoded RGBA over the gradient (before
+    reversing), then 3 rows of its geometry (see gradient_fill in _ADJUST)."""
+    s, w, h = fill["s"], fill["w"], fill["h"]
+    lut = adjust_math.fill_lut(s, node_ops.fill_color_at, LUT_SIZE)
+    cx, cy, c, si, length = adjust_math.fill_geometry(s, adjust_math.fill_box(s, w, h, s.get("layer_bounds")))
+    kind = adjust_math.FILL_TYPES.index(s["type"]) if s.get("type") in adjust_math.FILL_TYPES else 0
+    rows = [[cx, cy, c, si], [length, kind, 1.0 if s.get("reversed") else 0.0, h],
+            [float(s.get("angle", 90.0)), 0.0, 0.0, 0.0]]
+    return np.concatenate([lut, np.array(rows, np.float32)])
+
+
 _adjust_cache = {}
+
+
+def _fill(fill):
+    """(GPU texture, ADJ_NONE) of a gradient fill's table, cached by its settings."""
+    key = json.dumps(["fill", fill], sort_keys=True)
+    hit = _adjust_cache.get(key)
+    if hit is None:
+        data = _fill_data(fill)
+        buf = gpu.types.Buffer('FLOAT', data.size, data.ravel().tolist())
+        tex = gpu.types.GPUTexture((data.shape[0], 1), format='RGBA32F', data=buf)
+        if len(_adjust_cache) > 64:
+            _adjust_cache.clear()
+        hit = _adjust_cache[key] = (tex, ADJ_NONE)
+    return hit
 
 
 def _adjust(adj):
@@ -633,9 +747,90 @@ float levels1(float x, int row) {
 vec3 levels(vec3 c) {
   return vec3(levels1(levels1(c.r, 2), 0), levels1(levels1(c.g, 4), 0), levels1(levels1(c.b, 6), 0));
 }
+float bw_lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+vec3 bw_set_lum(vec3 c, float l) {
+  /* Photoshop's SetLum (the Color blend mode), clipped into gamut */
+  c += l - bw_lum(c);
+  float y = bw_lum(c);
+  float n = min3(c);
+  float x = max3(c);
+  if (n < 0.0) c = y + (c - y) * y / max(y - n, 1e-9);
+  if (x > 1.0) c = y + (c - y) * (1.0 - y) / max(x - y, 1e-9);
+  return clamp(c, 0.0, 1.0);
+}
+vec3 black_and_white(vec3 c) {
+  /* adjust_math.black_and_white: weights reds, yellows, greens, cyans / blues, magentas, tint / tint colour */
+  vec4 a = param(0);
+  vec4 b = param(1);
+  float mx = max3(c);
+  float mn = min3(c);
+  float md = c.r + c.g + c.b - mx - mn;
+  float primary = (c.r >= c.g && c.r >= c.b) ? a.x : ((c.g >= c.b) ? a.z : b.x);
+  float secondary = (c.r <= c.g && c.r <= c.b) ? a.w : ((c.g <= c.b) ? b.y : a.y);
+  float grey = clamp(mn + (md - mn) * secondary + (mx - md) * primary, 0.0, 1.0);
+  return (b.z > 0.5) ? bw_set_lum(param(2).rgb, grey) : vec3(grey);
+}
+vec3 threshold(vec3 c) {
+  return vec3((floor(dot(c, vec3(0.3, 0.59, 0.11)) * 255.0 + 0.5) >= param(0).x) ? 1.0 : 0.0);
+}
+vec3 exposure(vec3 c) {
+  /* In gamma 2.2, as Photoshop (adjust_math.exposure_curve) */
+  vec4 e = param(0);
+  vec3 v = pow(max(pow(clamp(c, 0.0, 1.0), vec3(2.2)) * exp2(e.x) + e.y, vec3(0.0)), vec3(1.0 / e.z));
+  return pow(clamp(v, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+vec4 gradient_fill(ivec2 p) {
+  /* adjust_math.fill_t over the table _fill_data makes: its last 3 entries hold the geometry */
+  int n = textureSize(lut, 0).x - 3;
+  vec4 g0 = texelFetch(lut, ivec2(n, 0), 0);
+  vec4 g1 = texelFetch(lut, ivec2(n + 1, 0), 0);
+  vec4 g2 = texelFetch(lut, ivec2(n + 2, 0), 0);
+  float dx = float(p.x) + 0.5 - g0.x;
+  float dy = g1.w - (float(p.y) + 0.5) - g0.y;      /* top-left origin, y down */
+  float u = dx * g0.z - dy * g0.w;
+  float half_len = g1.x * 0.5;
+  int style = int(g1.y + 0.5);
+  float t;
+  if (style == 1) {
+    t = length(vec2(dx, dy)) / half_len;
+  }
+  else if (style == 2) {
+    /* atan(0, 0) is undefined in GLSL: the centre pixel takes direction 0, as numpy's arctan2 does */
+    float a = (dx == 0.0 && dy == 0.0) ? 0.0 : degrees(atan(-dy, dx));
+    t = mod(g2.x - a, 360.0) / 360.0;
+  }
+  else if (style == 3) {
+    t = abs(u) / half_len;
+  }
+  else if (style == 4) {
+    t = (abs(u) + abs(dx * g0.w + dy * g0.z)) / half_len;
+  }
+  else {
+    t = 0.5 + u / g1.x;
+  }
+  t = clamp(t, 0.0, 1.0);
+  if (g1.z > 0.5) t = 1.0 - t;
+  float f = t * float(n - 1);
+  float i0 = floor(f);
+  vec4 a = texelFetch(lut, ivec2(int(i0), 0), 0);
+  vec4 b = texelFetch(lut, ivec2(min(int(i0) + 1, n - 1), 0), 0);
+  return mix(a, b, f - i0);
+}
 vec3 adjust(vec3 c) {
   if (adj_kind == %(ADJ_LEVELS)d) {
     return levels(c);
+  }
+  if (adj_kind == %(ADJ_INVERT)d) {
+    return 1.0 - c;
+  }
+  if (adj_kind == %(ADJ_THRESHOLD)d) {
+    return threshold(c);
+  }
+  if (adj_kind == %(ADJ_EXPOSURE)d) {
+    return exposure(c);
+  }
+  if (adj_kind == %(ADJ_BW)d) {
+    return black_and_white(c);
   }
   if (adj_kind == %(ADJ_CURVES)d) {
     return vec3(table(c.r).r, table(c.g).g, table(c.b).b);
@@ -682,6 +877,9 @@ vec4 fetch_src(ivec2 p, vec3 cb) {
   }
   if (src_kind == %(SRC_ADJUST)d) {
     return vec4(adjust(cb), 1.0);            /* the backdrop, adjusted */
+  }
+  if (src_kind == %(SRC_GRADIENT)d) {
+    return gradient_fill(p);                 /* encoded, straight */
   }
   return solid;
 }
@@ -921,6 +1119,8 @@ class _Run:
             return tex, SRC_IMAGE8 if tex.format == 'SRGB8_A8' else SRC_IMAGE, ZERO, False, None
         if "solid" in src:
             return None, SRC_SOLID, tuple(src["solid"]), False, None
+        if "fill" in src:
+            return None, SRC_GRADIENT, ZERO, False, _fill(src["fill"])
         if "adj" in src:
             if back is None:
                 return None

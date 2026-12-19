@@ -786,6 +786,153 @@ function bpsdSetGradientCurve(layer, c) {
 }
 
 /*
+ * Invert ... Gradient Fill settings (adjust_math's format: adj = { kind, s }) set through Photoshop's actions on the
+ * selected layer. Invert has none.
+ */
+function bpsdRgbDesc(c) {
+    function clamp01(v) { return Math.max(0, Math.min(1, Number(v))); }
+    var d = new ActionDescriptor();
+    d.putDouble(sid("red"), clamp01(c[0]) * 255);
+    d.putDouble(sid("grain"), clamp01(c[1]) * 255);
+    d.putDouble(sid("blue"), clamp01(c[2]) * 255);
+    return d;
+}
+
+function bpsdSetLayerTo(target, cls, d) {
+    var ref = new ActionReference();
+    ref.putEnumerated(sid(target), sid("ordinal"), sid("targetEnum"));
+    var desc = new ActionDescriptor();
+    desc.putReference(sid("null"), ref);
+    desc.putObject(sid("to"), sid(cls), d);
+    executeAction(sid("set"), desc, DialogModes.NO);
+}
+
+var BPSD_ADJUSTMENT_KINDS = {
+    invert: "INVERSION", threshold: "THRESHOLD", brightness_contrast: "BRIGHTNESSCONTRAST", exposure: "EXPOSURE",
+    color_balance: "COLORBALANCE", black_and_white: "BLACKANDWHITE", solid_color: "SOLIDFILL",
+    gradient_fill: "GRADIENTFILL"
+};
+
+function bpsdGradientDesc(g) {
+    function clamp01(v) { return Math.max(0, Math.min(1, Number(v))); }
+    var colors = new ActionList();
+    for (var i = 0; i < g.stops.length; i++) {
+        var st = g.stops[i], stop = new ActionDescriptor();
+        stop.putObject(sid("color"), sid("RGBColor"), bpsdRgbDesc([st[2], st[3], st[4]]));
+        stop.putEnumerated(sid("type"), sid("colorStopType"), sid("userStop"));
+        stop.putInteger(sid("location"), Math.round(clamp01(st[0]) * 4096));
+        stop.putInteger(sid("midpoint"), Math.round(Math.max(0.05, Math.min(0.95, Number(st[1]))) * 100));
+        colors.putObject(sid("colorStop"), stop);
+    }
+    var ops = g.opacity_stops || [[0, 0.5, 1], [1, 0.5, 1]];
+    var transparency = new ActionList();
+    for (var t = 0; t < ops.length; t++) {
+        var ts = new ActionDescriptor();
+        ts.putUnitDouble(sid("opacity"), sid("percentUnit"), clamp01(ops[t][2]) * 100);
+        ts.putInteger(sid("location"), Math.round(clamp01(ops[t][0]) * 4096));
+        ts.putInteger(sid("midpoint"), Math.round(Math.max(0.05, Math.min(0.95, Number(ops[t][1]))) * 100));
+        transparency.putObject(sid("transferSpec"), ts);
+    }
+    var grad = new ActionDescriptor();
+    grad.putString(sid("name"), g.name || "Custom");
+    grad.putEnumerated(sid("gradientForm"), sid("gradientForm"), sid("customStops"));
+    var smoothness = (g.smoothness === undefined || g.smoothness === null) ? 1 : g.smoothness;
+    grad.putDouble(sid("interfaceIconFrameDimmed"), Math.round(clamp01(smoothness) * 4096));
+    grad.putList(sid("colors"), colors);
+    grad.putList(sid("transparency"), transparency);
+    return grad;
+}
+
+function bpsdApplyBlockAdjustment(layer, adj) {
+    function clampInt(v, lo, hi) { return Math.max(lo, Math.min(hi, Math.round(Number(v)))); }
+    function num(v, d) { return (v === undefined || v === null) ? d : Number(v); }
+    var s = adj.s || {}, d = new ActionDescriptor();
+    bpsdSelectLayer(layer);
+    if (adj.kind === "invert") return;
+    if (adj.kind === "threshold") {
+        d.putInteger(sid("level"), clampInt(num(s.level, 128), 1, 255));
+        bpsdSetLayerTo("adjustmentLayer", "thresholdClassEvent", d);
+    } else if (adj.kind === "brightness_contrast") {
+        var legacy = !!s.legacy;
+        d.putInteger(sid("brightness"), clampInt(num(s.brightness, 0), legacy ? -100 : -150, legacy ? 100 : 150));
+        d.putInteger(sid("center"), clampInt(num(s.contrast, 0), legacy ? -100 : -50, 100));
+        d.putBoolean(sid("useLegacy"), legacy);
+        bpsdSetLayerTo("adjustmentLayer", "brightnessEvent", d);
+    } else if (adj.kind === "exposure") {
+        d.putEnumerated(sid("presetKind"), sid("presetKindType"), sid("presetKindCustom"));
+        d.putDouble(sid("exposure"), Math.max(-20, Math.min(20, num(s.exposure, 0))));
+        d.putDouble(sid("offset"), Math.max(-0.5, Math.min(0.5, num(s.offset, 0))));
+        d.putDouble(sid("gammaCorrection"), Math.max(0.01, Math.min(9.99, num(s.gamma, 1))));
+        bpsdSetLayerTo("adjustmentLayer", "exposure", d);
+    } else if (adj.kind === "color_balance") {
+        var parts = [["shadowLevels", "shadows"], ["midtoneLevels", "midtones"], ["highlightLevels", "highlights"]];
+        for (var i = 0; i < parts.length; i++) {
+            var values = s[parts[i][1]] || [0, 0, 0], l = new ActionList();
+            for (var c = 0; c < 3; c++) l.putInteger(clampInt(values[c], -100, 100));
+            d.putList(sid(parts[i][0]), l);
+        }
+        d.putBoolean(sid("preserveLuminosity"), s.preserve_luminosity !== false);
+        bpsdSetLayerTo("adjustmentLayer", "colorBalance", d);
+    } else if (adj.kind === "black_and_white") {
+        var w = s.weights || [40, 60, 40, 60, 20, 80];
+        var keys = ["red", "yellow", "grain", "cyan", "blue", "magenta"];
+        d.putEnumerated(sid("presetKind"), sid("presetKindType"), sid("presetKindCustom"));
+        for (var k = 0; k < 6; k++) d.putInteger(sid(keys[k]), clampInt(w[k], -200, 300));
+        d.putBoolean(sid("useTint"), !!s.tint);
+        d.putObject(sid("tintColor"), sid("RGBColor"), bpsdRgbDesc(s.tint_color || [225 / 255, 211 / 255, 179 / 255]));
+        bpsdSetLayerTo("adjustmentLayer", "blackAndWhite", d);
+    } else if (adj.kind === "solid_color") {
+        d.putObject(sid("color"), sid("RGBColor"), bpsdRgbDesc(s.color || [0, 0, 0]));
+        bpsdSetLayerTo("contentLayer", "solidColorLayer", d);
+    } else if (adj.kind === "gradient_fill") {
+        d.putBoolean(sid("dither"), !!s.dithered);
+        d.putEnumerated(sid("gradientsInterpolationMethod"), sid("gradientInterpolationMethodType"), sid(s.method || "perceptual"));
+        d.putUnitDouble(sid("angle"), sid("angleUnit"), num(s.angle, 90));
+        d.putEnumerated(sid("type"), sid("gradientType"), sid(s.type || "linear"));
+        d.putBoolean(sid("reverse"), !!s.reversed);
+        d.putBoolean(sid("align"), s.align !== false);
+        d.putUnitDouble(sid("scale"), sid("percentUnit"), num(s.scale, 100));
+        var off = s.offset || [0, 0], o = new ActionDescriptor();
+        o.putUnitDouble(sid("horizontal"), sid("percentUnit"), Number(off[0]));
+        o.putUnitDouble(sid("vertical"), sid("percentUnit"), Number(off[1]));
+        d.putObject(sid("offset"), sid("paint"), o);
+        d.putObject(sid("gradient"), sid("gradientClassEvent"), bpsdGradientDesc(s));
+        bpsdSetLayerTo("contentLayer", "gradientLayer", d);
+    } else {
+        throw new Error("unknown adjustment " + adj.kind);
+    }
+}
+
+/*
+ * Photoshop's lock state of a layer, to put back after a pixel edit had to unlock it. null when it can't be read.
+ */
+function bpsdReadLocks(layer) {
+    try {
+        return { all: layer.allLocked, pixels: layer.pixelsLocked, transparency: layer.transparentPixelsLocked };
+    } catch (e) {
+        return null;
+    }
+}
+
+/*
+ * Put a layer's locks back (was: bpsdReadLocks' result, or null), with Lock Transparency as Blender set it when the
+ * spec says.
+ */
+function bpsdRelock(layer, was, spec) {
+    var transparency = (spec.lock_transparency !== undefined && spec.lock_transparency !== null)
+        ? !!spec.lock_transparency : (was ? was.transparency : null);
+    try {
+        if (was && was.pixels) layer.pixelsLocked = true;
+        if (transparency !== null && layer.transparentPixelsLocked !== transparency) {
+            layer.transparentPixelsLocked = transparency;
+        }
+        if (was && was.all) layer.allLocked = true;
+    } catch (e) {
+        bpsdErrors.push(layer.name + " locks: " + e);
+    }
+}
+
+/*
  * Read-only: works out what a spec would change, without touching anything.
  *
  * This exists so suspendHistory is only entered when there is real work.
@@ -854,6 +1001,30 @@ function bpsdPlanLayer(spec) {
     var hueSat = false;
     var curves = false;
     var effects = false;
+    var adjust = false;
+    var lock = false;
+
+    if (spec.adjustment) {
+        var want = BPSD_ADJUSTMENT_KINDS[spec.adjustment.kind];
+        if (!want || layer.kind !== LayerKind[want]) {
+            bpsdErrors.push(layer.name + ": not a " + spec.adjustment.kind + " layer");
+            return null;
+        }
+        adjust = spec.adjustment.kind !== "invert";
+    }
+
+    if (spec.lock_transparency !== undefined && spec.lock_transparency !== null) {
+        // Groups and adjustment layers have no transparency of their own to lock
+        if (layer.typename === "ArtLayer" && layer.kind === LayerKind.NORMAL) {
+            try {
+                lock = layer.transparentPixelsLocked !== !!spec.lock_transparency;
+            } catch (e) {
+                bpsdErrors.push(layer.name + " locks: " + e);
+            }
+        } else {
+            bpsdSkipped.push(layer.name + " (no transparency to lock)");
+        }
+    }
 
     if (spec.levels) {
         if (layer.kind !== LayerKind.LEVELS) {
@@ -932,13 +1103,13 @@ function bpsdPlanLayer(spec) {
         }
     }
 
-    if (!fill && !clear && !gradient && !posterize && !levels && !hueSat && !curves && !effects
+    if (!fill && !clear && !gradient && !posterize && !levels && !hueSat && !curves && !effects && !adjust && !lock
             && props.blend === null && props.opacity === null && props.visible === null) return null;
 
     return {
         spec: spec, layer: layer, how: resolved.how,
         props: props, fill: fill, clear: clear, gradient: gradient, posterize: posterize, levels: levels,
-        hueSat: hueSat, curves: curves, effects: effects
+        hueSat: hueSat, curves: curves, effects: effects, adjust: adjust, lock: lock
     };
 }
 
@@ -982,6 +1153,17 @@ function bpsdApplyOne(item) {
         t = bpsdMark("effects", t);
     }
 
+    if (item.adjust) {
+        bpsdApplyBlockAdjustment(layer, spec.adjustment);
+        t = bpsdMark("adjustment", t);
+    }
+
+    if (item.lock && !item.fill && !item.clear) {
+        // A pixel edit sets it after the edit (bpsdRelock)
+        layer.transparentPixelsLocked = !!spec.lock_transparency;
+        t = bpsdMark("lock", t);
+    }
+
     if (item.gradient) {
         bpsdApplyGradient(layer, spec.gradient);
         t = bpsdMark("gradient", t);
@@ -1007,7 +1189,10 @@ function bpsdApplyOne(item) {
     bpsdSelectLayer(layer);
     t = bpsdMark("select_layer", t);
 
+    // Unlocked for the edit and locked again after it, as Photoshop had it (or as Blender set Lock Transparency)
+    var locks = null;
     if (!bpsdLayerIsUnlocked(layer)) {
+        locks = bpsdReadLocks(layer);
         try {
             layer.allLocked = false;
             layer.pixelsLocked = false;
@@ -1023,6 +1208,7 @@ function bpsdApplyOne(item) {
             bpsdClearSelection();
         });
         bpsdMark("clear", t);
+        if (locks || item.lock) bpsdRelock(layer, locks, spec);
 
         bpsdApplied.push({
             name: layer.name, id: layer.id, how: item.how,
@@ -1058,6 +1244,7 @@ function bpsdApplyOne(item) {
 
     bpsdDeletePattern(item);
     bpsdMark("delete_pattern", t);
+    if (locks || item.lock) bpsdRelock(layer, locks, spec);
 
     bpsdApplied.push({
         name: layer.name,
