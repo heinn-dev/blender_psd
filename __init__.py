@@ -45,6 +45,8 @@ from . import gradient_ramp
 from . import gpu_comp
 from . import effect_props
 from . import curves_widget
+from . import merged_image
+from . import psd_preview
 
 # Dynamic EnumProperty callbacks must keep the strings they return alive:
 # Blender holds raw pointers into them after the call, and once Python frees a
@@ -1073,6 +1075,9 @@ class BPSD_OT_connect_psd(bpy.types.Operator):
                 bpy.ops.bpsd.create_psd_nodes('EXEC_DEFAULT', wire_material=False,
                                               only_missing=not self.reload_pixels)
             else:
+                if gpu_comp.is_gpu_tree(ng):
+                    # Layer images a .blend was saved without (nothing to do when they're all here)
+                    bpy.ops.bpsd.load_all_layers('EXEC_DEFAULT', only_missing=True)
                 print("BPSD: Structure match, updating node values...")
                 bpy.ops.bpsd.update_psd_nodes('EXEC_DEFAULT')
 
@@ -1439,6 +1444,7 @@ def bpsd_load_post_handler(dummy):
             props.last_known_mtime_str = "0.0"
             props.structure_signature = ""
     stack_undo.reset()
+    psd_preview.reset()
     ui_ops.subscribe_mode_change()
     # The atlases' tile files (temp folder) may be gone or hold another file's layers
     atlas.forget_disk()
@@ -1516,6 +1522,7 @@ def bpsd_save_pre_handler(dummy):
                 if sync_prefs.save_on_blend_save():
                     bpy.ops.bpsd.save_all_layers('EXEC_DEFAULT')
                     break
+        psd_preview.flush()
     except Exception as e:
         print(f"BPSD Save Pre Error: {e}")
 
@@ -1568,6 +1575,7 @@ def unregister():
             handlers.remove(fn)
     stack_undo.unregister()
     gpu_comp.unregister()
+    psd_preview.unregister()
 
     del bpy.types.Scene.bpsd_props
 

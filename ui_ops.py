@@ -839,9 +839,8 @@ def finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=Fals
 
     reload_composite is set only on the push path. There Photoshop has already
     written a fresh flattened composite, and since we skip the re-parse nothing
-    else would refresh Blender's preview of it. On the legacy path this runs
-    *before* Photoshop re-saves, so reloading would pull in the black composite
-    photoshopapi just wrote.
+    else would refresh Blender's preview of it. On the legacy path it is set when
+    the save wrote Blender's own composite (psd_preview).
     """
     props = scene.bpsd_props
 
@@ -1079,10 +1078,12 @@ def perform_save_images(context, psd_path, images, property_items=None, force=Fa
 
     def run_legacy(skip_refresh=False):
         """Rebuild the whole PSD with photoshopapi, then poke Photoshop."""
-        if not psd_engine.write_all_layers(psd_path, updates, canvas_w, canvas_h):
+        from . import psd_preview
+        picture = psd_preview.for_save(scene.bpsd_props, psd_path)
+        if not psd_engine.write_all_layers(psd_path, updates, canvas_w, canvas_h, picture):
             return {'CANCELLED'}, "Write failed."
 
-        finalize_save(scene, psd_path, image_names, prop_keys)
+        finalize_save(scene, psd_path, image_names, prop_keys, reload_composite=picture is not None)
 
         if skip_refresh:
             return {'WARNING'}, "Saved to disk, but Photoshop refresh skipped (Unsaved changes in PS)."
@@ -1327,6 +1328,11 @@ class BPSD_OT_save_all_layers(bpy.types.Operator):
                 dirty_props.append(item)
 
         if not images_to_save and not dirty_props:
+            from . import merged_image, psd_preview
+            if not sync_prefs.sync_to_ps(props) and merged_image.is_black(active_psd) and psd_preview.update(props):
+                # An older version saved it with a black picture
+                self.report({'INFO'}, "No unsaved changes. Updated the PSD's preview image.")
+                return {'FINISHED'}
             msg = "No layers loaded." if self.force else "No unsaved changes found."
             self.report({'INFO'}, msg)
             return {'CANCELLED'}
@@ -1411,6 +1417,8 @@ class _AddAdjustmentLayer:
                 props.active_is_mask = False
                 break
 
+        from . import psd_preview
+        psd_preview.request(props)
         if sync_prefs.sync_to_ps(props) and not refreshed:
             self.report({'WARNING'}, f"Added '{self.layer_name}', but Photoshop has unsaved changes and wasn't refreshed.")
         else:

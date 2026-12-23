@@ -13,6 +13,7 @@ from . import layer_xmp
 from . import layer_effects
 from . import adjust_math
 from . import layer_style
+from . import merged_image
 
 # Returned in place of pixels when a layer's source data still matches the
 # digest the caller already has, so it can skip the upload and the repack.
@@ -1246,8 +1247,9 @@ def write_to_layered_file(layered_file, layer_path, blender_pixels, canvas_w, ca
             
     return True
 
-def _write_psd(layered_file, psd_path):
-    """Write to a sibling temp file, then swap it into place.
+def _write_psd(layered_file, psd_path, picture=None):
+    """Write to a sibling temp file, then swap it into place. picture: the merged image and thumbnail to put in
+    (merged_image.bake); without one the file keeps those it has.
 
     photoshopapi writes in place, so a crash or a full disk mid-write left a
     truncated PSD - the user's artwork. The temp name keeps the real extension
@@ -1257,18 +1259,15 @@ def _write_psd(layered_file, psd_path):
     tmp = f"{root}.bpsd-tmp{ext}"
     try:
         layered_file.write(tmp)
-        try:
-            os.replace(tmp, psd_path)
-        except OSError as e:
-            # Windows refuses to replace a file another process has open
-            # without delete sharing. Copying over it is the old in-place
-            # write; write() itself cannot be retried, it invalidates the file.
-            print(f"BPSD: could not swap in {tmp} ({e}); copying over instead")
-            if before_overwrite is not None:
-                before_overwrite(psd_path)
-            shutil.copyfile(tmp, psd_path)
-        if after_write is not None:
-            after_write(psd_path)
+        for write in ((lambda: merged_image.bake(tmp, *picture, old_path=psd_path)) if picture is not None else None,
+                      (lambda: merged_image.carry(tmp, psd_path)) if os.path.exists(psd_path) else None):
+            if write is not None:
+                try:
+                    write()
+                    break
+                except Exception as e:
+                    print(f"BPSD: the PSD's merged image could not be written: {e}")
+        _swap_in(tmp, psd_path)
     finally:
         try:
             if os.path.exists(tmp):
@@ -1276,7 +1275,39 @@ def _write_psd(layered_file, psd_path):
         except OSError:
             pass
 
-def write_all_layers(psd_path, updates, canvas_w, canvas_h):
+
+def write_merged(psd_path, pixels, thumbnail):
+    """Replace only the merged image and thumbnail of a PSD."""
+    root, ext = os.path.splitext(psd_path)
+    tmp = f"{root}.bpsd-tmp{ext}"
+    entry = _written_entry(psd_path)
+    try:
+        shutil.copyfile(psd_path, tmp)
+        merged_image.bake(tmp, pixels, thumbnail)
+        _swap_in(tmp, psd_path)
+        if entry is not None:
+            entry["stat"] = _stat_key(psd_path)         # the layers are the same
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _swap_in(tmp, psd_path):
+    try:
+        os.replace(tmp, psd_path)
+    except OSError as e:
+        # Windows refuses to replace a file another process has open
+        # without delete sharing. Copying over it is the old in-place
+        # write; write() itself cannot be retried, it invalidates the file.
+        print(f"BPSD: could not swap in {tmp} ({e}); copying over instead")
+        if before_overwrite is not None:
+            before_overwrite(psd_path)
+        shutil.copyfile(tmp, psd_path)
+    if after_write is not None:
+        after_write(psd_path)
+
+
+def write_all_layers(psd_path, updates, canvas_w, canvas_h, picture=None):
     try:
         layered_file = psapi.LayeredFile.read(psd_path)
         count = 0
@@ -1302,7 +1333,7 @@ def write_all_layers(psd_path, updates, canvas_w, canvas_h):
                 count += 1
 
         if count > 0:
-            _write_psd(layered_file, psd_path)
+            _write_psd(layered_file, psd_path, picture)
             return True
         return False
 
@@ -1339,7 +1370,10 @@ def create_psd(path, width, height, bits="8bit", fill="TRANSPARENT"):
     layer.center_y = height / 2
     layer.layer_id = 1
     document.add_layer(layer)
-    _write_psd(document, path)
+    pixels = np.zeros((height, width, 4), np.float32)
+    if value is not None:
+        pixels[..., :3], pixels[..., 3] = value, 1.0
+    _write_psd(document, path, (pixels, None) if bits in ("8bit", "16bit") else None)
 
 def rename_layer(psd_path, layer_id, new_name):
     try:

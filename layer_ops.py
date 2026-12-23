@@ -125,6 +125,8 @@ def structure_edit(op, context, what, edit, select_id=None, select_mask=None, pi
     target = select_id if select_id is not None else (result if type(result) is int and result > 0 else previous_id)
     if target:
         _select_by_id(context, target, was_mask if select_mask is None else select_mask)
+    from . import psd_preview
+    psd_preview.request(props)
     ui_ops.tag_redraw_views(context)
     return {'FINISHED'}
 

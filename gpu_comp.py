@@ -55,7 +55,8 @@ except Exception:          # no GPU module (some background builds)
     gpu = None
 
 IMAGE_KEY = "bpsd_gpu_psd"          # on a composite image: the PSD it shows
-KEEP_KEY = "bpsd_gpu_images"        # on the PSD node group: ID pointers to the PSD's layer images (see keep_images)
+KEEP_KEY = "bpsd_gpu_images"        # on PSD node groups of older files: ID pointers to the PSD's layer images
+HOLDER_KEY = "bpsd_image_holder"    # on the node group that holds a PSD's images: the PSD's path (see keep_images)
 RECIPE_KEY = "bpsd_gpu_recipe"      # on a composite image: the last recipe run into it (JSON)
 TREE_KEY = "bpsd_gpu"               # on the PSD node group: built to sample the composite
 NUDGE_KEY = "bpsd_gpu_nudge"        # on the group's Value node that makes EEVEE draw again
@@ -396,7 +397,18 @@ def merged_pixels(props, lower_index, upper_index):
         unit = planner.unit(upper_index, upper, [])
         if unit is not None:
             units.append(unit)
-    w, h = int(props.psd_width), int(props.psd_height)
+    return _stack_pixels(units, int(props.psd_width), int(props.psd_height))
+
+
+def canvas_pixels(props):
+    """The connected PSD's whole composite, as merged_pixels gives it. Every layer needs its image loaded."""
+    if not can_run():
+        return None
+    recipe = plan(props)
+    return _stack_pixels(recipe["stack"], recipe["w"], recipe["h"])
+
+
+def _stack_pixels(units, w, h):
     r = _Run(w, h)
     saved = (gpu.state.blend_get(), gpu.state.depth_test_get(), gpu.state.depth_mask_get())
     gpu.state.blend_set('NONE')
@@ -1483,21 +1495,73 @@ def effects_changed(path):
         print(f"BPSD: could not plan the GPU composite: {e}")
 
 
-def keep_images(ng, path, recipe):
+def _holder(path):
+    return next((g for g in bpy.data.node_groups if g.get(HOLDER_KEY) == path), None)
+
+
+def keep_images(ng, path, pages=()):
     """No node samples the layer images or effect pages in a GPU tree, and Blender doesn't save an image nobody
-    uses: the group points at every layer and mask image of its PSD and the pages its recipe uses from an ID
-    property, so a saved .blend keeps them (packed) and its composite can be run again from the recipe after
-    opening it."""
-    pages = _walk(recipe, ("page",))
-    images = sorted((img for img in bpy.data.images
-                     if img.get("psd_path") == path and (img.get("bpsd_managed") or img.name in pages)),
-                    key=lambda img: img.name)
-    current = ng.get(KEEP_KEY)
-    names = [img.name for img in images]
-    if current is not None and sorted(current.keys()) == sorted(str(i) for i in range(len(names))) \
-            and [current[str(i)].name if current[str(i)] is not None else None for i in range(len(names))] == names:
-        return
-    ng[KEEP_KEY] = {str(i): img for i, img in enumerate(images)}
+    uses: a node group of their own, used by no material (a fake user saves it), has an unlinked texture node for
+    every layer and mask image of the PSD and the pages its recipe uses. A saved .blend then keeps them (packed)
+    and its composite can be run again from the recipe after opening it.
+
+    They must not hang from the PSD's group: ID pointers in its custom properties lost their users to drawing
+    (Blender 5.2 copies a drawn material's node groups without counting those users, but uncounts them when it
+    frees the copy), so the images reached 0 users and the next save dropped them."""
+    if KEEP_KEY in ng:
+        del ng[KEEP_KEY]            # first: it takes the images' old users with it
+    images = {img.name: img for img in bpy.data.images
+              if img.get("psd_path") == path and (img.get("bpsd_managed") or img.name in pages)}
+    holder = _holder(path)
+    if holder is None:
+        if not images:
+            return
+        holder = bpy.data.node_groups.new(f".BPSD Images {os.path.basename(path)}", 'ShaderNodeTree')
+        holder[HOLDER_KEY] = path
+    if not holder.use_fake_user:
+        holder.use_fake_user = True
+    held = set()
+    for node in list(holder.nodes):
+        name = node.image.name if node.image is not None else None
+        if name in images and name not in held:
+            held.add(name)
+        else:
+            holder.nodes.remove(node)
+    for name in sorted(images.keys() - held):
+        holder.nodes.new('ShaderNodeTexImage').image = images[name]
+
+
+def release_images(path):
+    """The PSD's group is a node tree now, whose own nodes hold the images."""
+    holder = _holder(path)
+    if holder is not None:
+        bpy.data.node_groups.remove(holder)
+
+
+def _saved_recipe(path):
+    img = composite_image(path, 0, 0, create=False)
+    try:
+        return json.loads(img.get(RECIPE_KEY, "")) if img is not None else None
+    except ValueError:
+        return None
+
+
+@persistent
+def _hold_images(*_args):
+    """Before a save and after loading a .blend: every GPU tree's images are held, and those of a tree that is gone
+    or that nothing uses aren't. After loading this also moves files with KEEP_KEY over, before anything is drawn."""
+    try:
+        paths = {img.get(IMAGE_KEY) for img in bpy.data.images if img.get(IMAGE_KEY)}
+        for path in paths:
+            ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(path))
+            if is_gpu_tree(ng) and ng.users > 0:
+                keep_images(ng, path, _walk(_saved_recipe(path), ("page",)))
+        for holder in [g for g in bpy.data.node_groups if g.get(HOLDER_KEY)]:
+            ng = bpy.data.node_groups.get(ui_ops.get_psd_group_name(holder[HOLDER_KEY]))
+            if not is_gpu_tree(ng) or ng.users == 0:
+                bpy.data.node_groups.remove(holder)
+    except Exception as e:
+        print(f"BPSD: could not hold the layer images for the .blend: {e}")
 
 
 def _group_is_gpu(path):
@@ -1528,12 +1592,14 @@ def composite_now(path, nudge_tree=True, stroke_target=None):
     elif props is not None:
         recipe = plan(props)
     else:
-        img = composite_image(path, 0, 0, create=False)
-        try:
-            recipe = json.loads(img.get(RECIPE_KEY, "")) if img is not None else None
-        except ValueError:
-            recipe = None
+        recipe = _saved_recipe(path)
         if recipe is None:
+            return None
+        missing = [n for n in _walk(recipe, ("img", "mask", "page")) if n not in bpy.data.images]
+        if missing:
+            # They would draw white: the composite saved with the file is right
+            print(f"BPSD: {len(missing)} layer images aren't in this file, showing the saved composite of "
+                  f"{os.path.basename(path)}. Open the PSD in the sidebar to load them.")
             return None
     image = composite_image(path, recipe["w"], recipe["h"])
     passes, seconds = run(path, recipe, image, stroke_target=stroke_target)
@@ -1541,7 +1607,7 @@ def composite_now(path, nudge_tree=True, stroke_target=None):
     if stroke_target is None:
         stats["runs"] += 1
         if props is not None:
-            keep_images(ng, path, recipe)
+            keep_images(ng, path, _walk(recipe, ("page",)))
         text = json.dumps(recipe, sort_keys=True)
         if image.get(RECIPE_KEY) != text:
             image[RECIPE_KEY] = text
@@ -1763,6 +1829,7 @@ def _reset():
 @persistent
 def _load_post(*_args):
     _reset()
+    _hold_images()
     if available():
         bpy.app.timers.register(lambda: (request_all(), None)[1], first_interval=0.5)
     elif bpy.app.background:
@@ -1783,7 +1850,7 @@ def _undo_post(*_args):
     request_all()
 
 
-_HANDLERS = (("load_post", _load_post), ("undo_post", _undo_post), ("redo_post", _undo_post),
+_HANDLERS = (("load_post", _load_post), ("save_pre", _hold_images), ("undo_post", _undo_post), ("redo_post", _undo_post),
              ("render_init", _before_render), ("render_pre", _before_render), ("object_bake_pre", _before_render))
 
 

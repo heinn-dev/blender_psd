@@ -247,6 +247,12 @@ def _reconnect(path, pixels):
     props = bpy.context.scene.bpsd_props
     if props.active_psd_path and _key(props.active_psd_path) == _key(path):
         bpy.ops.bpsd.connect_psd('EXEC_DEFAULT', reload_pixels=pixels)
+        from . import psd_preview
+        psd_preview.request(props)
+
+
+def is_pending():
+    return bool(_pending)
 
 
 def _later(fn):

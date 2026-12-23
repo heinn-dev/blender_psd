@@ -2396,8 +2396,9 @@ def _build_psd_tree(ng, props, layout, plan, gpu_tree=False):
     ng["bpsd_structure_signature"] = props.structure_signature
     ng["bpsd_graph_version"] = GRAPH_VERSION
     ng["bpsd_gpu"] = gpu_tree
-    if not gpu_tree and "bpsd_gpu_images" in ng:
-        del ng["bpsd_gpu_images"]           # the GPU tree's image references (gpu_comp.keep_images)
+    if not gpu_tree:
+        from . import gpu_comp
+        gpu_comp.release_images(props.active_psd_path)
     ng[fx_preview.ASSIGN_KEY] = layout.assign_json()
 
     b = _PSDBuilder(ng, props)
